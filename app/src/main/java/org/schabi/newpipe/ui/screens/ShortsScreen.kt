@@ -329,7 +329,24 @@ fun ShortsScreen(
                         val chUrl = det?.channelUrl?.ifBlank { target.channelUrl } ?: target.channelUrl
                         isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
                         NewPipeRepository.markVideoAsWatched(context, activeWatchUrl)
-                    }
+                        val currentSlot = pagerState.currentPage % 3
+                        val nextSlot = (pagerState.currentPage + 1) % 3
+                        // Pausar el resto de slots
+                        playerPool.forEachIndexed { idx, p -> if (idx != currentSlot) p.pause() }
+
+                        // Pre-cargar en disco los primeros 1.8 MB de N+1 y N+2 en paralelo
+                        listOf(1, 2).forEach { ahead ->
+                            shortsState.shorts.getOrNull(pagerState.currentPage + ahead)?.let { upcoming ->
+                                launch {
+                                    val det = detailsCache[NewPipeRepository.normalizeYouTubeWatchUrl(upcoming.url)]
+                                        ?: NewPipeRepository.loadVideoDetails(upcoming.url, context).getOrNull()
+                                            ?.also { detailsCache[NewPipeRepository.normalizeYouTubeWatchUrl(upcoming.url)] = it }
+                                    val opt = det?.let(::pickBestProgressiveOption) ?: return@launch
+                                    MediaCacheManager.precacheStreamChunk(context, httpDataSourceFactory, opt.videoUrl)
+                                    if (ahead == 1) prepareShortInSlot(nextSlot, upcoming, autoPlay = false)
+                                }
+                            }
+                        }
 
                     // Pre-bufferear INMEDIATAMENTE el siguiente Short en el segundo ExoPlayer
                     shortsState.shorts.getOrNull(pagerState.currentPage + 1)?.let { nextShort ->
