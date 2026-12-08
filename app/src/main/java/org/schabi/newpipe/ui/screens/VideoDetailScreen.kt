@@ -1,7 +1,13 @@
 package org.schabi.newpipe.ui.screens
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,8 +59,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +79,7 @@ import org.schabi.newpipe.ui.data.CommentItem
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoQualityOption
+import kotlin.math.abs
 
 @Composable
 fun VideoDetailScreen(
@@ -91,6 +102,9 @@ fun VideoDetailScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val minimizeThresholdPx = with(density) { 130.dp.toPx() }
+    val dragOffsetY = remember { Animatable(0f) }
 
     var isSubscribed by remember(videoUrl, details?.channelUrl) { mutableStateOf(false) }
     var showDownloadSheet by remember(videoUrl) { mutableStateOf(false) }
@@ -102,6 +116,10 @@ fun VideoDetailScreen(
 
     val pagerState = rememberPagerState(pageCount = { 3 })
     val pagerTabs = listOf("Relacionados", "Comentarios", "Descripción")
+
+    LaunchedEffect(videoUrl) {
+        dragOffsetY.snapTo(0f)
+    }
 
     LaunchedEffect(details?.channelUrl) {
         val chUrl = details?.channelUrl
@@ -147,79 +165,131 @@ fun VideoDetailScreen(
         return
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Reproductor 16:9 arriba
-        if (details != null && selectedQuality != null) {
-            EmbeddedPlayer(
-                exoPlayer = exoPlayer,
-                qualities = details.qualities,
-                selectedQuality = selectedQuality,
-                onSelectQuality = onSelectQuality,
-                isFullscreen = false,
-                onToggleFullscreen = onToggleFullscreen,
-                onMinimize = onMinimize,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
+    val swipeDownModifier = Modifier.pointerInput(minimizeThresholdPx) {
+        val touchSlop = viewConfiguration.touchSlop
+        awaitEachGesture {
+            val down = awaitFirstDown(
+                requireUnconsumed = false,
+                pass = PointerEventPass.Initial
             )
-        } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .background(Color.Black)
-            ) {
-                IconButton(
-                    onClick = onMinimize,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.KeyboardArrowDown,
-                        contentDescription = "Minimizar",
-                        tint = Color.White
-                    )
-                }
-                if (isLoading) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.align(Alignment.Center),
-                        color = Color.White
-                    )
-                }
-            }
-        }
+            var totalDx = 0f
+            var totalDy = 0f
+            var isVerticalMinimizeDrag = false
+            var prevPosition = down.position
 
-        when {
-            isLoading -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
+            while (true) {
+                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                val change = event.changes.firstOrNull { it.id == down.id }
+                    ?: event.changes.firstOrNull()
+                    ?: break
+
+                if (!change.pressed) {
+                    if (isVerticalMinimizeDrag) {
+                        change.consume()
+                        val currentOffset = dragOffsetY.value
+                        scope.launch {
+                            if (currentOffset >= minimizeThresholdPx) {
+                                dragOffsetY.animateTo(
+                                    targetValue = minimizeThresholdPx * 2.2f,
+                                    animationSpec = tween(durationMillis = 150)
+                                )
+                                dragOffsetY.snapTo(0f)
+                                onMinimize()
+                            } else {
+                                dragOffsetY.animateTo(
+                                    targetValue = 0f,
+                                    animationSpec = spring(
+                                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                                        stiffness = Spring.StiffnessMedium
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    break
                 }
-            }
-            errorMessage != null -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = errorMessage,
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(onClick = onRetry) {
-                        Text("Reintentar")
+
+                val delta = change.position - prevPosition
+                prevPosition = change.position
+                totalDx += delta.x
+                totalDy += delta.y
+
+                if (!isVerticalMinimizeDrag) {
+                    if (totalDy > touchSlop && abs(totalDy) > abs(totalDx) * 1.35f) {
+                        isVerticalMinimizeDrag = true
+                    } else if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy)) {
+                        break
+                    }
+                }
+
+                if (isVerticalMinimizeDrag) {
+                    change.consume()
+                    val nextOffset = (dragOffsetY.value + delta.y).coerceAtLeast(0f)
+                    scope.launch {
+                        dragOffsetY.snapTo(nextOffset)
                     }
                 }
             }
-            details != null -> {
-                // Cabecera fija: Título, Canal + Suscribir y Chips de acción
+        }
+    }
+
+    val dragProgress = (dragOffsetY.value / (minimizeThresholdPx * 2f)).coerceIn(0f, 1f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                translationY = dragOffsetY.value
+                val scale = 1f - (dragProgress * 0.08f)
+                scaleX = scale
+                scaleY = scale
+                alpha = 1f - (dragProgress * 0.25f)
+            }
+    ) {
+        // Zona superior deslizable hacia abajo para minimizar al minireproductor
+        Column(modifier = Modifier.fillMaxWidth().then(swipeDownModifier)) {
+            if (details != null && selectedQuality != null) {
+                EmbeddedPlayer(
+                    exoPlayer = exoPlayer,
+                    qualities = details.qualities,
+                    selectedQuality = selectedQuality,
+                    onSelectQuality = onSelectQuality,
+                    isFullscreen = false,
+                    onToggleFullscreen = onToggleFullscreen,
+                    onMinimize = onMinimize,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .background(Color.Black)
+                ) {
+                    IconButton(
+                        onClick = onMinimize,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Minimizar",
+                            tint = Color.White
+                        )
+                    }
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.align(Alignment.Center),
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            if (details != null) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -355,7 +425,6 @@ fun VideoDetailScreen(
                         }
                     }
 
-                    // Pestañas deslizables: Relacionados | Comentarios | Descripción
                     TabRow(selectedTabIndex = pagerState.currentPage) {
                         pagerTabs.forEachIndexed { index, title ->
                             Tab(
@@ -368,8 +437,38 @@ fun VideoDetailScreen(
                         }
                     }
                 }
+            }
+        }
 
-                // Contenido deslizable horizontalmente
+        when {
+            isLoading -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+            errorMessage != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = onRetry) {
+                        Text("Reintentar")
+                    }
+                }
+            }
+            details != null -> {
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
@@ -377,7 +476,6 @@ fun VideoDetailScreen(
                         .fillMaxWidth()
                 ) { page ->
                     when (page) {
-                        // Pestaña 0: Videos relacionados
                         0 -> {
                             if (details.relatedVideos.isEmpty()) {
                                 Box(
@@ -403,7 +501,6 @@ fun VideoDetailScreen(
                             }
                         }
 
-                        // Pestaña 1: Comentarios
                         1 -> {
                             when {
                                 isLoadingComments -> {
@@ -511,7 +608,6 @@ fun VideoDetailScreen(
                             }
                         }
 
-                        // Pestaña 2: Descripción y detalles
                         else -> {
                             Column(
                                 modifier = Modifier
