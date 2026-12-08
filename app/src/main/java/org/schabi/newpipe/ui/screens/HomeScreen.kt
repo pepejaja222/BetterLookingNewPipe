@@ -4,17 +4,22 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -26,9 +31,8 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -40,7 +44,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -56,6 +63,8 @@ fun HomeScreen(
     onOpenSettings: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val focusRequester = remember { FocusRequester() }
     val categories = listOf("Tendencias", "Música", "Videojuegos", "Tecnología", "Noticias", "Directos")
 
     var selectedCategory by rememberSaveable { mutableStateOf("Tendencias") }
@@ -83,11 +92,13 @@ fun HomeScreen(
     }
 
     fun runSearch(query: String) {
-        if (query.isBlank()) return
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return
+        focusManager.clearFocus()
         scope.launch {
             isLoading = true
             errorMessage = null
-            NewPipeRepository.searchVideos(query.trim())
+            NewPipeRepository.searchVideos(trimmed)
                 .onSuccess { videos = it }
                 .onFailure { errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
             isLoading = false
@@ -98,39 +109,100 @@ fun HomeScreen(
         if (videos.isEmpty()) loadCategory(selectedCategory)
     }
 
+    LaunchedEffect(isSearching) {
+        if (isSearching) {
+            runCatching { focusRequester.requestFocus() }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = {
-                if (isSearching) {
-                    TextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("Buscar videos o canales...") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { runSearch(searchQuery) }),
-                        colors = TextFieldDefaults.colors(
-                            focusedContainerColor = Color.Transparent,
-                            unfocusedContainerColor = Color.Transparent,
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    Text("NewPipe", style = MaterialTheme.typography.titleLarge)
-                }
-            },
-            actions = {
-                if (isSearching) {
+        if (isSearching) {
+            Surface(
+                tonalElevation = 3.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp)
+                ) {
                     IconButton(onClick = {
+                        focusManager.clearFocus()
                         isSearching = false
                         searchQuery = ""
                         loadCategory(selectedCategory)
                     }) {
-                        Icon(Icons.Default.Close, contentDescription = "Cerrar búsqueda")
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Salir de búsqueda"
+                        )
                     }
-                } else {
+
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (searchQuery.isEmpty()) {
+                                    Text(
+                                        text = "Buscar en YouTube...",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(
+                                        onSearch = { runSearch(searchQuery) }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(focusRequester)
+                                )
+                            }
+
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Limpiar texto"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    IconButton(onClick = { runSearch(searchQuery) }) {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Buscar"
+                        )
+                    }
+                }
+            }
+        } else {
+            TopAppBar(
+                title = {
+                    Text("NewPipe", style = MaterialTheme.typography.titleLarge)
+                },
+                actions = {
                     IconButton(onClick = { isSearching = true }) {
                         Icon(Icons.Default.Search, contentDescription = "Buscar")
                     }
@@ -141,10 +213,8 @@ fun HomeScreen(
                         Icon(Icons.Default.Settings, contentDescription = "Ajustes")
                     }
                 }
-            }
-        )
+            )
 
-        if (!isSearching) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -177,9 +247,29 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { loadCategory(selectedCategory) }) {
+                        Button(onClick = {
+                            if (isSearching && searchQuery.isNotBlank()) {
+                                runSearch(searchQuery)
+                            } else {
+                                loadCategory(selectedCategory)
+                            }
+                        }) {
                             Text("Reintentar")
                         }
+                    }
+                }
+                videos.isEmpty() -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No se encontraron resultados",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
                 else -> {
