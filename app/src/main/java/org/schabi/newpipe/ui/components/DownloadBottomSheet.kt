@@ -1,19 +1,24 @@
 package org.schabi.newpipe.ui.components
 
+import android.Manifest
 import android.app.DownloadManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Download
@@ -36,7 +41,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import org.schabi.newpipe.ui.data.DownloadStreamOption
+import java.io.File
+
+private const val DOWNLOAD_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,6 +62,18 @@ fun DownloadBottomSheet(
             videoTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
         )
     }
+    var pendingOption by remember { mutableStateOf<DownloadStreamOption?>(null) }
+
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        val opt = pendingOption
+        if (opt != null) {
+            enqueueSystemDownload(context, fileName.ifBlank { "NewPipe_Video" }, opt)
+            pendingOption = null
+            onDismiss()
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -60,7 +82,8 @@ fun DownloadBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp)
         ) {
             Text(
                 text = "Descargar",
@@ -86,19 +109,23 @@ fun DownloadBottomSheet(
                     modifier = Modifier.padding(vertical = 24.dp)
                 )
             } else {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp)
-                ) {
-                    items(options) { option ->
-                        Surface(
-                            tonalElevation = 1.dp,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clickable {
+                options.forEach { option ->
+                    Surface(
+                        tonalElevation = 1.dp,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clickable {
+                                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    pendingOption = option
+                                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                                } else {
                                     enqueueSystemDownload(
                                         context = context,
                                         title = fileName.ifBlank { "NewPipe_Video" },
@@ -106,35 +133,35 @@ fun DownloadBottomSheet(
                                     )
                                     onDismiss()
                                 }
-                        ) {
-                            ListItem(
-                                headlineContent = { Text(option.label) },
-                                supportingContent = {
-                                    Text(if (option.isAudio) "Solo pista de audio" else "Archivo de video")
-                                },
-                                leadingContent = {
-                                    Icon(
-                                        imageVector = if (option.isAudio) {
-                                            Icons.Default.AudioFile
-                                        } else {
-                                            Icons.Default.VideoFile
-                                        },
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                },
-                                trailingContent = {
-                                    Icon(
-                                        imageVector = Icons.Default.Download,
-                                        contentDescription = "Iniciar descarga"
-                                    )
-                                }
-                            )
-                        }
+                            }
+                    ) {
+                        ListItem(
+                            headlineContent = { Text(option.label) },
+                            supportingContent = {
+                                Text(if (option.isAudio) "Solo pista de audio" else "Archivo de video")
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = if (option.isAudio) {
+                                        Icons.Default.AudioFile
+                                    } else {
+                                        Icons.Default.VideoFile
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            trailingContent = {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "Iniciar descarga"
+                                )
+                            }
+                        )
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 }
@@ -144,29 +171,54 @@ private fun enqueueSystemDownload(
     title: String,
     option: DownloadStreamOption
 ) {
-    runCatching {
-        val safeName = title.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()
+    try {
+        val safeName = title
+            .replace(Regex("[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ _-]"), "_")
+            .trim()
+            .ifBlank { "NewPipe_Media" }
         val fullFileName = "$safeName.${option.extension}"
-        val request = DownloadManager.Request(Uri.parse(option.url))
+        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+        if (dm == null) {
+            Toast.makeText(context, "Gestor de descargas no disponible", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val baseRequest = DownloadManager.Request(Uri.parse(option.url))
             .setTitle(fullFileName)
             .setDescription("Descargando con NewPipe")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(
+            .addRequestHeader("User-Agent", DOWNLOAD_USER_AGENT)
+
+        try {
+            val publicDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "NewPipe"
+            )
+            if (!publicDir.exists()) publicDir.mkdirs()
+            baseRequest.setDestinationInExternalPublicDir(
                 Environment.DIRECTORY_DOWNLOADS,
                 "NewPipe/$fullFileName"
             )
-            .addRequestHeader(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-            )
+            dm.enqueue(baseRequest)
+        } catch (_: Throwable) {
+            val fallbackRequest = DownloadManager.Request(Uri.parse(option.url))
+                .setTitle(fullFileName)
+                .setDescription("Descargando con NewPipe")
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                .addRequestHeader("User-Agent", DOWNLOAD_USER_AGENT)
+                .setDestinationInExternalFilesDir(
+                    context,
+                    Environment.DIRECTORY_DOWNLOADS,
+                    "NewPipe/$fullFileName"
+                )
+            dm.enqueue(fallbackRequest)
+        }
 
-        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        dm.enqueue(request)
         Toast.makeText(context, "Descarga iniciada: $fullFileName", Toast.LENGTH_SHORT).show()
-    }.onFailure {
+    } catch (t: Throwable) {
         Toast.makeText(
             context,
-            "No se pudo iniciar la descarga: ${it.localizedMessage}",
+            "Error al descargar: ${t.localizedMessage ?: "URL no válida"}",
             Toast.LENGTH_LONG
         ).show()
     }
