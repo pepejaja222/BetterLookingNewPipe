@@ -1,0 +1,205 @@
+package org.schabi.newpipe.ui.components
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import org.json.JSONObject
+import org.schabi.newpipe.ui.data.YouTubeAccountProfile
+
+private const val YOUTUBE_LOGIN_URL =
+    "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fm.youtube.com%2F&hl=es"
+
+@SuppressLint("SetJavaScriptEnabled")
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun YouTubeLoginDialog(
+    onDismiss: () -> Unit,
+    onAccountConnected: (YouTubeAccountProfile) -> Unit
+) {
+    var isLoading by remember { mutableStateOf(true) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var alreadyCaptured by remember { mutableStateOf(false) }
+
+    fun captureProfileFromWebView(view: WebView?, cookies: String) {
+        if (alreadyCaptured) return
+        if (view == null) {
+            alreadyCaptured = true
+            onAccountConnected(
+                YouTubeAccountProfile(
+                    name = "Cuenta de YouTube",
+                    handle = "",
+                    avatarUrl = "",
+                    cookies = cookies
+                )
+            )
+            return
+        }
+
+        val jsExtract = """
+            (function() {
+                try {
+                    var img = document.querySelector('img[alt*="Avatar"], img[alt*="perfil"], button[aria-label*="Cuenta"] img, ytm-topbar-menu-button-renderer img');
+                    var avatar = img ? (img.src || '') : '';
+                    var labelBtn = document.querySelector('button[aria-label*="Cuenta"], button[aria-label*="Account"]');
+                    var rawLabel = labelBtn ? (labelBtn.getAttribute('aria-label') || '') : '';
+                    return JSON.stringify({ avatar: avatar, label: rawLabel });
+                } catch (e) {
+                    return JSON.stringify({ avatar: '', label: '' });
+                }
+            })();
+        """.trimIndent()
+
+        view.evaluateJavascript(jsExtract) { rawResult ->
+            if (alreadyCaptured) return@evaluateJavascript
+            alreadyCaptured = true
+            var avatarUrl = ""
+            var parsedName = "Cuenta de YouTube"
+            runCatching {
+                val cleaned = rawResult
+                    ?.trim()
+                    ?.removeSurrounding("\"")
+                    ?.replace("\\\"", "\"")
+                    ?.replace("\\\\", "\\")
+                if (!cleaned.isNullOrBlank()) {
+                    val obj = JSONObject(cleaned)
+                    avatarUrl = obj.optString("avatar", "")
+                    val lbl = obj.optString("label", "")
+                    if (lbl.contains(":")) {
+                        val candidate = lbl.substringAfter(":").trim()
+                        if (candidate.isNotBlank()) parsedName = candidate
+                    }
+                }
+            }
+            onAccountConnected(
+                YouTubeAccountProfile(
+                    name = parsedName,
+                    handle = "",
+                    avatarUrl = avatarUrl,
+                    cookies = cookies
+                )
+            )
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                TopAppBar(
+                    title = { Text("Iniciar sesión en YouTube") },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Cerrar")
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = {
+                            val cookieMgr = CookieManager.getInstance()
+                            cookieMgr.flush()
+                            val ytCookies = cookieMgr.getCookie("https://m.youtube.com").orEmpty()
+                            captureProfileFromWebView(webViewRef, ytCookies)
+                        }) {
+                            Icon(Icons.Default.Check, contentDescription = null)
+                            Text("Listo")
+                        }
+                    }
+                )
+
+                if (isLoading) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                val cookieManager = CookieManager.getInstance()
+                                cookieManager.setAcceptCookie(true)
+                                cookieManager.setAcceptThirdPartyCookies(this, true)
+
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        isLoading = newProgress < 100
+                                    }
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean = false
+
+                                    override fun onPageStarted(
+                                        view: WebView?,
+                                        url: String?,
+                                        favicon: Bitmap?
+                                    ) {
+                                        isLoading = true
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        isLoading = false
+                                        val currentUrl = url.orEmpty()
+                                        if (currentUrl.contains("youtube.com")) {
+                                            val cookieMgr = CookieManager.getInstance()
+                                            cookieMgr.flush()
+                                            val cookies = cookieMgr.getCookie("https://m.youtube.com").orEmpty()
+                                            if (cookies.contains("SAPISID=") || cookies.contains("__Secure-3PSID=")) {
+                                                view?.postDelayed({
+                                                    captureProfileFromWebView(view, cookies)
+                                                }, 1200L)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                webViewRef = this
+                                loadUrl(YOUTUBE_LOGIN_URL)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
