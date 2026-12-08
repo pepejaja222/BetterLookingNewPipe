@@ -49,6 +49,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.BuildConfig
+import org.schabi.newpipe.ui.data.AppPreferences
+import org.schabi.newpipe.ui.data.FeedRefreshInterval
 import org.schabi.newpipe.ui.data.ThemeMode
 import java.io.File
 import java.util.zip.ZipEntry
@@ -90,6 +92,9 @@ fun SettingsScreen(
     }
     var selectedLanguage by remember {
         mutableStateOf(prefs.getString("content_language", "es") ?: "es")
+    }
+    var refreshInterval by remember {
+        mutableStateOf(AppPreferences.getFeedRefreshInterval(context))
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -194,6 +199,25 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
+                        Text("Actualización del feed \"Para ti\"", style = MaterialTheme.typography.titleMedium)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState())
+                        ) {
+                            FeedRefreshInterval.entries.forEach { interval ->
+                                FilterChip(
+                                    selected = refreshInterval == interval,
+                                    onClick = {
+                                        refreshInterval = interval
+                                        AppPreferences.setFeedRefreshInterval(context, interval)
+                                    },
+                                    label = { Text(interval.label) }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
                         Text("Calidad predeterminada", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
