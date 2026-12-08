@@ -14,6 +14,7 @@ object YouTubeAccountService {
     private const val YT_ORIGIN = "https://www.youtube.com"
     private const val YT_BROWSE_ENDPOINT = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
     private const val YT_SEARCH_ENDPOINT = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+    private const val YT_REEL_SEQUENCE_ENDPOINT = "https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?prettyPrint=false"
     private const val YT_LIKE_ENDPOINT = "https://www.youtube.com/youtubei/v1/like/like?prettyPrint=false"
     private const val YT_DISLIKE_ENDPOINT = "https://www.youtube.com/youtubei/v1/like/dislike?prettyPrint=false"
     private const val YT_REMOVELIKE_ENDPOINT = "https://www.youtube.com/youtubei/v1/like/removelike?prettyPrint=false"
@@ -66,27 +67,34 @@ object YouTubeAccountService {
     private fun postYouTubeApi(
         context: Context,
         endpoint: String,
-        body: JSONObject
+        body: JSONObject,
+        allowPublicFallback: Boolean = false
     ): JSONObject? {
-        val account = AppPreferences.getYouTubeAccount(context) ?: return null
-        if (!AppPreferences.isSyncAccountCookiesEnabled(context) || account.cookies.isBlank()) return null
+        val account = AppPreferences.getYouTubeAccount(context)
+        val hasCookies = account != null &&
+            AppPreferences.isSyncAccountCookiesEnabled(context) &&
+            account.cookies.isNotBlank()
+
+        if (!hasCookies && !allowPublicFallback) return null
 
         return runCatching {
             val url = URL(endpoint)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 8_000
-                readTimeout = 10_000
+                connectTimeout = 6_000
+                readTimeout = 8_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
                 setRequestProperty("User-Agent", WEB_USER_AGENT)
                 setRequestProperty("Origin", YT_ORIGIN)
                 setRequestProperty("Referer", "$YT_ORIGIN/")
-                setRequestProperty("Cookie", account.cookies)
                 setRequestProperty("X-YouTube-Client-Name", "1")
                 setRequestProperty("X-YouTube-Client-Version", "2.20250115.01.00")
-                buildSapisidHash(account.cookies)?.let { auth ->
-                    setRequestProperty("Authorization", auth)
+                if (hasCookies && account != null) {
+                    setRequestProperty("Cookie", account.cookies)
+                    buildSapisidHash(account.cookies)?.let { auth ->
+                        setRequestProperty("Authorization", auth)
+                    }
                 }
             }
 
@@ -119,34 +127,54 @@ object YouTubeAccountService {
                 .distinctBy { it.url }
         }
 
-    suspend fun fetchAccountShorts(context: Context, pageIndex: Int = 0): List<VideoItem> =
+    suspend fun fetchShortsFast(context: Context, pageIndex: Int = 0): List<VideoItem> =
         withContext(Dispatchers.IO) {
-            if (!isAccountActive(context)) return@withContext emptyList()
             val results = mutableListOf<VideoItem>()
+            val clientCtx = buildClientContext(context)
 
-            // 1. Extraer el estante de Shorts personalizados desde el inicio de la cuenta
-            if (pageIndex == 0) {
-                val homePayload = JSONObject()
-                    .put("context", buildClientContext(context))
-                    .put("browseId", "FEwhat_to_watch")
-                postYouTubeApi(context, YT_BROWSE_ENDPOINT, homePayload)?.let { json ->
-                    collectVideosRecursive(json, results, shortsOnly = true)
-                }
+            // 1. Secuencia nativa de Shorts (funciona tanto con cuenta como sin cuenta)
+            val seqPayload = JSONObject().put("context", clientCtx)
+            postYouTubeApi(
+                context = context,
+                endpoint = YT_REEL_SEQUENCE_ENDPOINT,
+                body = seqPayload,
+                allowPublicFallback = true
+            )?.let { json ->
+                collectVideosRecursive(json, results, shortsOnly = true)
             }
 
-            // 2. Buscar Shorts adicionales personalizados con la sesión del usuario
-            val queries = listOf("#shorts", "shorts", "youtube shorts", "shorts populares")
-            val searchPayload = JSONObject()
-                .put("context", buildClientContext(context))
-                .put("query", queries[pageIndex % queries.size])
-            postYouTubeApi(context, YT_SEARCH_ENDPOINT, searchPayload)?.let { json ->
-                collectVideosRecursive(json, results, shortsOnly = true)
+            // 2. Búsqueda rápida de Shorts en Innertube si necesitamos más variedad
+            if (results.size < 12) {
+                val queries = listOf(
+                    "#shorts",
+                    "shorts viral",
+                    "youtube shorts",
+                    "shorts español",
+                    "shorts humor",
+                    "shorts curiosidades"
+                )
+                val query = queries[pageIndex % queries.size]
+                val searchPayload = JSONObject()
+                    .put("context", clientCtx)
+                    .put("query", query)
+
+                postYouTubeApi(
+                    context = context,
+                    endpoint = YT_SEARCH_ENDPOINT,
+                    body = searchPayload,
+                    allowPublicFallback = true
+                )?.let { json ->
+                    collectVideosRecursive(json, results, shortsOnly = true)
+                }
             }
 
             results
                 .filter { it.url.isNotBlank() }
                 .distinctBy { it.url }
         }
+
+    suspend fun fetchAccountShorts(context: Context, pageIndex: Int = 0): List<VideoItem> =
+        fetchShortsFast(context, pageIndex)
 
     suspend fun fetchAccountSubscriptions(context: Context): List<SubscriptionItem> =
         withContext(Dispatchers.IO) {
@@ -238,28 +266,33 @@ object YouTubeAccountService {
         out: MutableList<VideoItem>,
         shortsOnly: Boolean
     ) {
-        if (out.size >= 60) return
+        if (out.size >= 50) return
         when (node) {
             is JSONObject -> {
                 if (!shortsOnly) {
                     if (node.has("videoRenderer")) {
-                        parseVideoRenderer(node.getJSONObject("videoRenderer"))?.let { out.add(it) }
+                        parseVideoRenderer(node.getJSONObject("videoRenderer"), allowShorts = false)?.let { out.add(it) }
                     }
                     if (node.has("lockupViewModel")) {
                         parseLockupViewModel(node.getJSONObject("lockupViewModel"))?.let { out.add(it) }
                     }
                 } else {
+                    if (node.has("reelWatchEndpoint")) {
+                        parseReelWatchEndpoint(node.getJSONObject("reelWatchEndpoint"))?.let { out.add(it) }
+                    }
                     if (node.has("reelItemRenderer")) {
                         parseReelItemRenderer(node.getJSONObject("reelItemRenderer"))?.let { out.add(it) }
                     }
                     if (node.has("shortsLockupViewModel")) {
                         parseShortsLockup(node.getJSONObject("shortsLockupViewModel"))?.let { out.add(it) }
                     }
+                    if (node.has("videoRenderer")) {
+                        parseVideoRenderer(node.getJSONObject("videoRenderer"), allowShorts = true)?.let { out.add(it) }
+                    }
                 }
                 val keys = node.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    // No entrar en estantes de Shorts cuando buscamos vídeos normales para "Para ti"
                     if (!shortsOnly && (k == "reelShelfRenderer" || k == "shortsLockupViewModel" || k == "reelItemRenderer")) {
                         continue
                     }
@@ -274,14 +307,37 @@ object YouTubeAccountService {
         }
     }
 
-    private fun parseVideoRenderer(vr: JSONObject): VideoItem? {
+    private fun parseReelWatchEndpoint(ep: JSONObject): VideoItem? {
+        val videoId = ep.optString("videoId").takeIf { it.isNotBlank() } ?: return null
+        val thumb = ep.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
+            .orEmpty()
+        val finalThumb = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+        return VideoItem(
+            title = "YouTube Short",
+            channel = "Creador",
+            channelUrl = "",
+            views = "",
+            duration = "SHORT",
+            thumbnailUrl = finalThumb,
+            url = "https://www.youtube.com/shorts/$videoId"
+        )
+    }
+
+    private fun parseVideoRenderer(vr: JSONObject, allowShorts: Boolean): VideoItem? {
         val videoId = vr.optString("videoId").takeIf { it.isNotBlank() } ?: return null
         val navUrl = vr.optJSONObject("navigationEndpoint")
             ?.optJSONObject("commandMetadata")
             ?.optJSONObject("webCommandMetadata")
             ?.optString("url")
             .orEmpty()
-        if (navUrl.contains("/shorts/")) return null
+        val isShortUrl = navUrl.contains("/shorts/")
+        val lengthText = readText(vr.optJSONObject("lengthText"))
+        val isShortDuration = lengthText.startsWith("0:") || lengthText.startsWith("1:00")
+
+        if (!allowShorts && isShortUrl) return null
+        if (allowShorts && !isShortUrl && !isShortDuration) return null
 
         val title = readText(vr.optJSONObject("title")).ifBlank { return null }
         val ownerObj = vr.optJSONObject("ownerText") ?: vr.optJSONObject("longBylineText")
@@ -299,16 +355,15 @@ object YouTubeAccountService {
             .orEmpty()
         val finalThumb = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
         val views = readText(vr.optJSONObject("viewCountText"))
-        val duration = readText(vr.optJSONObject("lengthText"))
 
         return VideoItem(
             title = title,
             channel = channelName,
             channelUrl = channelUrl,
             views = views,
-            duration = duration,
+            duration = if (allowShorts) "SHORT" else lengthText,
             thumbnailUrl = finalThumb,
-            url = "https://www.youtube.com/watch?v=$videoId"
+            url = if (allowShorts) "https://www.youtube.com/shorts/$videoId" else "https://www.youtube.com/watch?v=$videoId"
         )
     }
 
