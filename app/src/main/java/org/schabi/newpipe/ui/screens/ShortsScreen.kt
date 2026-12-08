@@ -755,12 +755,13 @@ fun ShortsScreen(
                         text = {
                             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                                 SafeOutlinedTextField(
-                                        value = commentDraft,
-                                        onValueChange = { commentDraft = it },
-                                        placeholder = "Añade un comentario público...",
-                                        singleLine = true,
-                                        modifier = Modifier.weight(1f)
-                                    )
+                                    value = newPlaylistName,
+                                    onValueChange = { newPlaylistName = it },
+                                    label = "Nueva lista",
+                                    placeholder = "Nombre de la lista...",
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                                 if (newPlaylistName.isNotBlank()) {
                                     TextButton(onClick = {
                                         val name = newPlaylistName.trim()
