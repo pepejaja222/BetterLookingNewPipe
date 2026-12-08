@@ -334,7 +334,7 @@ private fun startNativeNewPipeDownload(
             storageFile,
             kind,
             threads,
-            streamInfo.url,
+            streamInfo,
             psName,
             null,
             0L,
