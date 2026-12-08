@@ -201,7 +201,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
-                dao.allSubscriptions.blockingFirst(emptyList()).map { entity ->
+                dao.subscriptions.blockingFirst(mutableListOf()).map { entity ->
                     SubscriptionItem(
                         serviceId = entity.serviceId,
                         name = entity.name ?: "Canal",
@@ -245,8 +245,7 @@ object NewPipeRepository {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
                 dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
-                    .blockingFirst(emptyList())
-                    .isNotEmpty()
+                    .blockingGet() != null
             }.getOrDefault(false)
         }
 
@@ -259,9 +258,9 @@ object NewPipeRepository {
         runCatching {
             val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
             val existing = dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
-                .blockingFirst(emptyList())
+                .blockingGet()
 
-            if (existing.isNotEmpty()) {
+            if (existing != null) {
                 dao.delete(existing)
                 false
             } else {
@@ -281,7 +280,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).streamHistoryDAO()
-                dao.history.blockingFirst(emptyList())
+                dao.history.blockingFirst(mutableListOf())
                     .map { it.toStreamInfoItem().toVideoItem() }
             }
         }
@@ -290,7 +289,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).playlistDAO()
-                dao.all.blockingFirst(emptyList()).map { entity ->
+                dao.allPlaylists.blockingFirst(mutableListOf()).map { entity ->
                     PlaylistItem(
                         id = entity.uid,
                         name = entity.name ?: "Lista sin nombre"
@@ -305,7 +304,7 @@ object NewPipeRepository {
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val dao = NewPipeDatabase.getInstance(context).playlistStreamDAO()
-            dao.getOrderedStreamsOf(playlistId).blockingFirst(emptyList())
+            dao.getOrderedStreamsOf(playlistId).blockingFirst(mutableListOf())
                 .map { it.toStreamInfoItem().toVideoItem() }
         }
     }
