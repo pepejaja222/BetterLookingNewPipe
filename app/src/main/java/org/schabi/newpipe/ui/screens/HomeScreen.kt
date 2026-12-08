@@ -1,21 +1,16 @@
 package org.schabi.newpipe.ui.screens
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -23,21 +18,18 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,36 +59,32 @@ import org.schabi.newpipe.ui.data.VideoItem
 @Composable
 fun HomeScreen(
     onOpenVideo: (String) -> Unit,
-    onOpenChannel: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onLongPressVideo: (VideoItem) -> Unit,
+    onOpenChannel: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
-    val categories = listOf("Para ti", "Tendencias", "Música", "Videojuegos", "Tecnología", "Noticias")
 
     var refreshInterval by remember { mutableStateOf(AppPreferences.getFeedRefreshInterval(context)) }
-    var selectedCategory by rememberSaveable { mutableStateOf("Para ti") }
     var isSearching by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    fun loadCategory(category: String, silent: Boolean = false) {
-        selectedCategory = category
+    fun loadFeed(fromPull: Boolean = false, silent: Boolean = false) {
         scope.launch {
-            if (!silent) {
+            if (fromPull) {
+                isRefreshing = true
+            } else if (!silent) {
                 isLoading = true
                 errorMessage = null
             }
-            val result = when (category) {
-                "Para ti" -> NewPipeRepository.loadPersonalizedFeed(context)
-                "Tendencias" -> NewPipeRepository.loadTrending()
-                else -> NewPipeRepository.searchVideos(category)
-            }
-            result
+
+            NewPipeRepository.loadPersonalizedFeed(context)
                 .onSuccess { newList ->
                     if (newList.isNotEmpty() || !silent) {
                         videos = newList
@@ -104,13 +92,13 @@ fun HomeScreen(
                     errorMessage = null
                 }
                 .onFailure {
-                    if (!silent) {
-                        errorMessage = it.localizedMessage ?: "Error al cargar contenido"
+                    if (!silent && !fromPull) {
+                        errorMessage = it.localizedMessage ?: "Error al cargar el feed"
                     }
                 }
-            if (!silent) {
-                isLoading = false
-            }
+
+            isLoading = false
+            isRefreshing = false
         }
     }
 
@@ -131,17 +119,17 @@ fun HomeScreen(
     LaunchedEffect(Unit) {
         refreshInterval = AppPreferences.getFeedRefreshInterval(context)
         if (videos.isEmpty()) {
-            loadCategory(selectedCategory)
-        } else if (selectedCategory == "Para ti" && refreshInterval == FeedRefreshInterval.REALTIME) {
-            loadCategory("Para ti", silent = true)
+            loadFeed()
+        } else if (refreshInterval == FeedRefreshInterval.REALTIME) {
+            loadFeed(silent = true)
         }
     }
 
-    LaunchedEffect(selectedCategory, isSearching, refreshInterval) {
-        if (selectedCategory == "Para ti" && !isSearching && refreshInterval.intervalMillis > 0L) {
+    LaunchedEffect(isSearching, refreshInterval) {
+        if (!isSearching && refreshInterval.intervalMillis > 0L) {
             while (true) {
                 delay(refreshInterval.intervalMillis)
-                loadCategory("Para ti", silent = true)
+                loadFeed(silent = true)
             }
         }
     }
@@ -170,7 +158,7 @@ fun HomeScreen(
                         focusManager.clearFocus()
                         isSearching = false
                         searchQuery = ""
-                        loadCategory(selectedCategory)
+                        loadFeed()
                     }) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -237,69 +225,36 @@ fun HomeScreen(
         } else {
             TopAppBar(
                 title = {
-                    Text("NewPipe", style = MaterialTheme.typography.titleLarge)
+                    Text("Para ti", style = MaterialTheme.typography.titleLarge)
                 },
                 actions = {
                     IconButton(onClick = { isSearching = true }) {
                         Icon(Icons.Default.Search, contentDescription = "Buscar")
                     }
-                    IconButton(onClick = { loadCategory(selectedCategory) }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
-                    }
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(Icons.Default.Settings, contentDescription = "Ajustes")
-                    }
                 }
             )
-
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(categories) { category ->
-                    FilterChip(
-                        selected = selectedCategory == category,
-                        onClick = { loadCategory(category) },
-                        label = { Text(category) }
-                    )
-                }
-            }
-
-            if (selectedCategory == "Para ti") {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            val entries = FeedRefreshInterval.entries
-                            val next = entries[(entries.indexOf(refreshInterval) + 1) % entries.size]
-                            refreshInterval = next
-                            AppPreferences.setFeedRefreshInterval(context, next)
-                        }
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AutoAwesome,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Suscripciones y relacionados • Auto: ${refreshInterval.label} (toca para cambiar)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                isLoading -> {
-                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                if (isSearching && searchQuery.isNotBlank()) {
+                    runSearch(searchQuery)
+                } else {
+                    loadFeed(fromPull = true)
                 }
-                errorMessage != null -> {
+            },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            when {
+                isLoading && videos.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
+                }
+                errorMessage != null && videos.isEmpty() -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -316,7 +271,7 @@ fun HomeScreen(
                             if (isSearching && searchQuery.isNotBlank()) {
                                 runSearch(searchQuery)
                             } else {
-                                loadCategory(selectedCategory)
+                                loadFeed()
                             }
                         }) {
                             Text("Reintentar")
@@ -343,6 +298,7 @@ fun HomeScreen(
                             VideoCard(
                                 video = video,
                                 onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                                onLongClick = { onLongPressVideo(video) },
                                 onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
                             )
                         }
