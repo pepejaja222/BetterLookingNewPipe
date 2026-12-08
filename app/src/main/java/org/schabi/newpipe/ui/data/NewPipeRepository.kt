@@ -110,6 +110,21 @@ object NewPipeRepository {
         trendingNextPage = null
     }
 
+    fun isShortVideo(item: VideoItem): Boolean {
+        if (item.url.contains("/shorts/", ignoreCase = true)) return true
+        if (item.duration.equals("SHORT", ignoreCase = true)) return true
+        if (item.title.contains("#shorts", ignoreCase = true)) return true
+        return false
+    }
+
+    private fun applyShortsPolicy(context: Context, list: List<VideoItem>): List<VideoItem> {
+        return if (AppPreferences.areShortsEnabled(context)) {
+            list
+        } else {
+            list.filterNot { isShortVideo(it) }
+        }
+    }
+
     private suspend fun <T> withAutoRetry(
         attempts: Int = 4,
         initialDelayMs: Long = 350L,
@@ -159,14 +174,27 @@ object NewPipeRepository {
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
+            // 1. Si hay una cuenta de Google iniciada, priorizar sus recomendaciones reales de YouTube
+            val googleRecs = if (pageIndex == 0 && YouTubeAccountService.isAccountActive(context)) {
+                YouTubeAccountService.fetchAccountHomeRecommendations(context)
+                    .filterNot { it.url in existingUrls }
+            } else {
+                emptyList()
+            }
+
+            if (googleRecs.size >= 10) {
+                return@withAutoRetry applyShortsPolicy(context, googleRecs.distinctBy { it.url })
+            }
+
             val subs = getSubscriptions(context).getOrDefault(emptyList())
             val history = getHistory(context).getOrDefault(emptyList())
 
-            if (subs.isEmpty() && history.isEmpty()) {
+            if (googleRecs.isEmpty() && subs.isEmpty() && history.isEmpty()) {
                 val trending = loadTrending(resetPage = pageIndex == 0).getOrThrow()
-                return@withAutoRetry trending
-                    .distinctBy { it.url }
-                    .filterNot { it.url in existingUrls }
+                return@withAutoRetry applyShortsPolicy(
+                    context,
+                    trending.distinctBy { it.url }.filterNot { it.url in existingUrls }
+                )
             }
 
             val subVideos = mutableListOf<VideoItem>()
@@ -195,7 +223,7 @@ object NewPipeRepository {
 
             val relatedVideos = mutableListOf<VideoItem>()
             val seedPool = if (pageIndex == 0) {
-                history.take(6).shuffled().take(3).map { it.url }
+                (googleRecs.take(3).map { it.url } + history.take(5).map { it.url }).distinct().take(4)
             } else {
                 val deeperHistory = history.drop(pageIndex * 2).take(3).map { it.url }
                 val fromCurrentFeed = existingUrls.toList().shuffled().take(3)
@@ -219,8 +247,9 @@ object NewPipeRepository {
             val shuffledSubs = subVideos.shuffled()
             val shuffledRelated = relatedVideos.shuffled()
             val combined = mutableListOf<VideoItem>()
-            val maxLen = maxOf(shuffledSubs.size, shuffledRelated.size)
+            combined.addAll(googleRecs)
 
+            val maxLen = maxOf(shuffledSubs.size, shuffledRelated.size)
             for (i in 0 until maxLen) {
                 if (i < shuffledSubs.size) combined.add(shuffledSubs[i])
                 if (i < shuffledRelated.size) combined.add(shuffledRelated[i])
@@ -230,7 +259,7 @@ object NewPipeRepository {
                 .distinctBy { it.url }
                 .filterNot { it.url in existingUrls }
 
-            if (freshItems.size >= 8) {
+            val finalItems = if (freshItems.size >= 8) {
                 freshItems
             } else {
                 val extraTrending = loadTrending(resetPage = pageIndex == 0)
@@ -238,18 +267,62 @@ object NewPipeRepository {
                     .filterNot { it.url in existingUrls }
                 (freshItems + extraTrending).distinctBy { it.url }
             }
+
+            applyShortsPolicy(context, finalItems)
         }
     }
 
-    suspend fun searchVideos(query: String): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
-        withAutoRetry {
-            val extractor = ServiceList.YouTube.getSearchExtractor(query)
-            extractor.fetchPage()
-            extractor.initialPage.items
-                .filterIsInstance<StreamInfoItem>()
-                .map { it.toVideoItem() }
+    suspend fun loadShortsFeedPage(
+        context: Context,
+        pageIndex: Int,
+        existingUrls: Set<String>
+    ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
+        withAutoRetry(attempts = 3) {
+            val collected = mutableListOf<VideoItem>()
+
+            // 1. Si hay sesión de Google, cargar Shorts personalizados de la cuenta
+            if (pageIndex == 0 && YouTubeAccountService.isAccountActive(context)) {
+                collected.addAll(YouTubeAccountService.fetchAccountShorts(context))
+            }
+
+            // 2. Complementar con búsqueda y canales suscritos filtrados para formato corto
+            val queries = listOf("shorts", "#shorts", "youtube shorts viral", "shorts español")
+            val query = queries[pageIndex % queries.size]
+            runCatching {
+                val extractor = ServiceList.YouTube.getSearchExtractor(query)
+                extractor.fetchPage()
+                val found = extractor.initialPage.items
+                    .filterIsInstance<StreamInfoItem>()
+                    .filter { it.duration in 1..62 || it.url.contains("/shorts/") }
+                    .map { item ->
+                        val base = item.toVideoItem()
+                        if (base.url.contains("watch?v=")) {
+                            val id = base.url.substringAfter("v=").substringBefore("&")
+                            base.copy(url = "https://www.youtube.com/shorts/$id", duration = "SHORT")
+                        } else {
+                            base
+                        }
+                    }
+                collected.addAll(found)
+            }
+
+            collected
+                .distinctBy { it.url }
+                .filterNot { it.url in existingUrls }
         }
     }
+
+    suspend fun searchVideos(query: String, context: Context? = null): Result<List<VideoItem>> =
+        withContext(Dispatchers.IO) {
+            withAutoRetry {
+                val extractor = ServiceList.YouTube.getSearchExtractor(query)
+                extractor.fetchPage()
+                val raw = extractor.initialPage.items
+                    .filterIsInstance<StreamInfoItem>()
+                    .map { it.toVideoItem() }
+                if (context != null) applyShortsPolicy(context, raw) else raw
+            }
+        }
 
     suspend fun getStreamInfo(videoUrl: String): Result<StreamInfo> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
@@ -257,87 +330,91 @@ object NewPipeRepository {
         }
     }
 
-    suspend fun loadVideoDetails(videoUrl: String): Result<VideoDetails> = withContext(Dispatchers.IO) {
-        withAutoRetry {
-            val info = fetchStreamInfoCached(videoUrl)
-            val bestAudioUrl = info.audioStreams
-                .filter { it.content.isNotBlank() }
-                .maxByOrNull { it.averageBitrate }
-                ?.content
+    suspend fun loadVideoDetails(videoUrl: String, context: Context? = null): Result<VideoDetails> =
+        withContext(Dispatchers.IO) {
+            withAutoRetry {
+                val info = fetchStreamInfoCached(videoUrl)
+                val bestAudioUrl = info.audioStreams
+                    .filter { it.content.isNotBlank() }
+                    .maxByOrNull { it.averageBitrate }
+                    ?.content
 
-            val qualities = mutableListOf<VideoQualityOption>()
-            val downloadOptions = mutableListOf<DownloadStreamOption>()
+                val qualities = mutableListOf<VideoQualityOption>()
+                val downloadOptions = mutableListOf<DownloadStreamOption>()
 
-            info.videoStreams
-                .filter { it.content.isNotBlank() }
-                .distinctBy { it.resolution }
-                .sortedByDescending { parseResolution(it.resolution) }
-                .forEach { stream ->
-                    qualities.add(VideoQualityOption(stream.resolution, stream.content, null))
-                    val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "mp4"
-                    downloadOptions.add(
-                        DownloadStreamOption(
-                            label = "Video ${stream.resolution} (${ext.uppercase(Locale.US)})",
-                            extension = ext,
-                            url = stream.content,
-                            isAudio = false
-                        )
-                    )
-                }
-
-            if (bestAudioUrl != null) {
-                info.videoOnlyStreams
+                info.videoStreams
                     .filter { it.content.isNotBlank() }
                     .distinctBy { it.resolution }
                     .sortedByDescending { parseResolution(it.resolution) }
                     .forEach { stream ->
-                        val label = "${stream.resolution} HD"
-                        if (qualities.none { it.label == stream.resolution }) {
-                            qualities.add(VideoQualityOption(label, stream.content, bestAudioUrl))
-                        }
-                    }
-            }
-
-            if (!info.hlsUrl.isNullOrBlank()) {
-                qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
-            }
-
-            info.audioStreams
-                .filter { it.content.isNotBlank() }
-                .sortedByDescending { it.averageBitrate }
-                .forEach { stream ->
-                    val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "m4a"
-                    val kbps = if (stream.averageBitrate > 0) "${stream.averageBitrate} kbps" else "Alta calidad"
-                    downloadOptions.add(
-                        DownloadStreamOption(
-                            label = "Audio ${ext.uppercase(Locale.US)} ($kbps)",
-                            extension = ext,
-                            url = stream.content,
-                            isAudio = true
+                        qualities.add(VideoQualityOption(stream.resolution, stream.content, null))
+                        val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "mp4"
+                        downloadOptions.add(
+                            DownloadStreamOption(
+                                label = "Video ${stream.resolution} (${ext.uppercase(Locale.US)})",
+                                extension = ext,
+                                url = stream.content,
+                                isAudio = false
+                            )
                         )
-                    )
+                    }
+
+                if (bestAudioUrl != null) {
+                    info.videoOnlyStreams
+                        .filter { it.content.isNotBlank() }
+                        .distinctBy { it.resolution }
+                        .sortedByDescending { parseResolution(it.resolution) }
+                        .forEach { stream ->
+                            val label = "${stream.resolution} HD"
+                            if (qualities.none { it.label == stream.resolution }) {
+                                qualities.add(VideoQualityOption(label, stream.content, bestAudioUrl))
+                            }
+                        }
                 }
 
-            VideoDetails(
-                title = info.name ?: "Sin título",
-                channelName = info.uploaderName ?: "Canal desconocido",
-                channelUrl = info.uploaderUrl.orEmpty(),
-                channelAvatarUrl = info.uploaderAvatars.lastOrNull()?.url.orEmpty(),
-                viewsText = formatViews(info.viewCount),
-                likesText = formatCount(info.likeCount),
-                uploadDate = info.textualUploadDate.orEmpty(),
-                description = cleanHtml(info.description?.content),
-                thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
-                url = info.url ?: videoUrl,
-                qualities = qualities,
-                downloadOptions = downloadOptions,
-                relatedVideos = info.relatedItems
+                if (!info.hlsUrl.isNullOrBlank()) {
+                    qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
+                }
+
+                info.audioStreams
+                    .filter { it.content.isNotBlank() }
+                    .sortedByDescending { it.averageBitrate }
+                    .forEach { stream ->
+                        val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "m4a"
+                        val kbps = if (stream.averageBitrate > 0) "${stream.averageBitrate} kbps" else "Alta calidad"
+                        downloadOptions.add(
+                            DownloadStreamOption(
+                                label = "Audio ${ext.uppercase(Locale.US)} ($kbps)",
+                                extension = ext,
+                                url = stream.content,
+                                isAudio = true
+                            )
+                        )
+                    }
+
+                val rawRelated = info.relatedItems
                     .filterIsInstance<StreamInfoItem>()
-                    .map { it.toVideoItem() },
-                rawStreamInfo = info
-            )
+                    .map { it.toVideoItem() }
+                val filteredRelated = if (context != null) applyShortsPolicy(context, rawRelated) else rawRelated
+
+                VideoDetails(
+                    title = info.name ?: "Sin título",
+                    channelName = info.uploaderName ?: "Canal desconocido",
+                    channelUrl = info.uploaderUrl.orEmpty(),
+                    channelAvatarUrl = info.uploaderAvatars.lastOrNull()?.url.orEmpty(),
+                    viewsText = formatViews(info.viewCount),
+                    likesText = formatCount(info.likeCount),
+                    uploadDate = info.textualUploadDate.orEmpty(),
+                    description = cleanHtml(info.description?.content),
+                    thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
+                    url = info.url ?: videoUrl,
+                    qualities = qualities,
+                    downloadOptions = downloadOptions,
+                    relatedVideos = filteredRelated,
+                    rawStreamInfo = info
+                )
+            }
         }
-    }
 
     suspend fun loadComments(videoUrl: String): Result<CommentsPageResult> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
@@ -417,35 +494,37 @@ object NewPipeRepository {
         }
     }
 
-    suspend fun loadChannel(channelUrl: String): Result<ChannelDetails> = withContext(Dispatchers.IO) {
-        withAutoRetry {
-            val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
-            val videos = info.tabs.firstOrNull()?.let { firstTab ->
-                runCatching {
-                    ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
-                        .relatedItems
-                        .filterIsInstance<StreamInfoItem>()
-                        .map { it.toVideoItem() }
-                }.getOrDefault(emptyList())
-            }.orEmpty()
+    suspend fun loadChannel(channelUrl: String, context: Context? = null): Result<ChannelDetails> =
+        withContext(Dispatchers.IO) {
+            withAutoRetry {
+                val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
+                val rawVideos = info.tabs.firstOrNull()?.let { firstTab ->
+                    runCatching {
+                        ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
+                            .relatedItems
+                            .filterIsInstance<StreamInfoItem>()
+                            .map { it.toVideoItem() }
+                    }.getOrDefault(emptyList())
+                }.orEmpty()
+                val videos = if (context != null) applyShortsPolicy(context, rawVideos) else rawVideos
 
-            ChannelDetails(
-                name = info.name ?: "Canal",
-                url = info.url ?: channelUrl,
-                avatarUrl = info.avatars.lastOrNull()?.url.orEmpty(),
-                bannerUrl = info.banners.lastOrNull()?.url.orEmpty(),
-                subscribersText = formatSubscribers(info.subscriberCount),
-                description = cleanHtml(info.description),
-                videos = videos
-            )
+                ChannelDetails(
+                    name = info.name ?: "Canal",
+                    url = info.url ?: channelUrl,
+                    avatarUrl = info.avatars.lastOrNull()?.url.orEmpty(),
+                    bannerUrl = info.banners.lastOrNull()?.url.orEmpty(),
+                    subscribersText = formatSubscribers(info.subscriberCount),
+                    description = cleanHtml(info.description),
+                    videos = videos
+                )
+            }
         }
-    }
 
     suspend fun getSubscriptions(context: Context): Result<List<SubscriptionItem>> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
-                dao.getAll().blockingFirst(emptyList()).map { entity ->
+                val localSubs = dao.getAll().blockingFirst(emptyList()).map { entity ->
                     SubscriptionItem(
                         serviceId = entity.serviceId,
                         name = entity.name ?: "Canal",
@@ -454,6 +533,15 @@ object NewPipeRepository {
                         subscribersText = formatSubscribers(entity.subscriberCount ?: -1L)
                     )
                 }
+
+                // Si hay cuenta de Google iniciada, fusionar las suscripciones reales de YouTube
+                val remoteSubs = if (YouTubeAccountService.isAccountActive(context)) {
+                    YouTubeAccountService.fetchAccountSubscriptions(context)
+                } else {
+                    emptyList()
+                }
+
+                (remoteSubs + localSubs).distinctBy { it.url }
             }
         }
 
@@ -488,18 +576,24 @@ object NewPipeRepository {
                     }
                 }
             }
-            Pair(subs, feedVideos.distinctBy { it.url })
+            Pair(subs, applyShortsPolicy(context, feedVideos.distinctBy { it.url }))
         }
     }
 
     suspend fun isSubscribed(context: Context, channelUrl: String): Boolean =
         withContext(Dispatchers.IO) {
             if (channelUrl.isBlank()) return@withContext false
-            runCatching {
+            val localMatch = runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
-                dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
-                    .blockingGet() != null
+                dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl).blockingGet() != null
             }.getOrDefault(false)
+            if (localMatch) return@withContext true
+
+            if (YouTubeAccountService.isAccountActive(context)) {
+                val remote = YouTubeAccountService.fetchAccountSubscriptions(context)
+                return@withContext remote.any { it.url == channelUrl }
+            }
+            false
         }
 
     suspend fun toggleSubscription(
@@ -513,7 +607,7 @@ object NewPipeRepository {
             val existing = dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
                 .blockingGet()
 
-            if (existing != null) {
+            val nowSubscribed = if (existing != null) {
                 dao.delete(existing)
                 false
             } else {
@@ -526,6 +620,13 @@ object NewPipeRepository {
                 dao.insert(entity)
                 true
             }
+
+            // Sincronizar también con la cuenta de Google si está activa
+            if (YouTubeAccountService.isAccountActive(context)) {
+                YouTubeAccountService.subscribeChannelWithAccount(context, channelUrl, nowSubscribed)
+            }
+
+            nowSubscribed
         }
     }
 
