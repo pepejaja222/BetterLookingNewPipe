@@ -63,7 +63,48 @@ object AppPreferences {
     fun setPersonalizedFeedEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONALIZED_FEED, enabled).apply()
     } 
+    private const val KEY_FEED_GRID_COLUMNS = "feed_grid_columns_key"
+    private const val KEY_PLAYER_GESTURES = "player_brightness_volume_gestures_key"
+    private const val KEY_ACCOUNT_NAME = "yt_account_display_name_key"
+    private const val KEY_ACCOUNT_HANDLE = "yt_account_handle_key"
+    private const val KEY_ACCOUNT_AVATAR = "yt_account_avatar_url_key"
 
+    /** 1 = Grande (1 por fila), 2 = Mediano (2 por fila), 3 = Compacto (3 por fila) */
+    fun getFeedGridColumns(context: Context): Int =
+        safeInt(context, KEY_FEED_GRID_COLUMNS, 1).coerceIn(1, 3)
+
+    fun setFeedGridColumns(context: Context, columns: Int) {
+        prefs(context).edit().putInt(KEY_FEED_GRID_COLUMNS, columns.coerceIn(1, 3)).apply()
+    }
+
+    fun isPlayerGesturesEnabled(context: Context): Boolean =
+        safeBoolean(context, KEY_PLAYER_GESTURES, true)
+
+    fun setPlayerGesturesEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_PLAYER_GESTURES, enabled).apply()
+    }
+
+    fun saveYouTubeAccountProfile(
+        context: Context,
+        displayName: String,
+        handle: String,
+        avatarUrl: String
+    ) {
+        prefs(context).edit()
+            .putString(KEY_ACCOUNT_NAME, displayName)
+            .putString(KEY_ACCOUNT_HANDLE, handle)
+            .putString(KEY_ACCOUNT_AVATAR, avatarUrl)
+            .apply()
+    }
+
+    fun getYouTubeAccountDisplayName(context: Context): String =
+        safeString(context, KEY_ACCOUNT_NAME, "")
+
+    fun getYouTubeAccountHandle(context: Context): String =
+        safeString(context, KEY_ACCOUNT_HANDLE, "")
+
+    fun getYouTubeAccountAvatarUrl(context: Context): String =
+        safeString(context, KEY_ACCOUNT_AVATAR, "")
     // --- Tema y colores ---
     fun getThemeMode(context: Context): ThemeMode {
         val raw = safeString(context, "m3_theme_mode", ThemeMode.SYSTEM.name)
