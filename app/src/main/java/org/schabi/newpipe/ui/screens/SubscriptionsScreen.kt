@@ -121,7 +121,7 @@ fun SubscriptionsScreen(
         derivedStateOf {
             val total = subsState.listState.layoutInfo.totalItemsCount
             val lastVisible = subsState.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 4
+            total > 0 && lastVisible >= total - 5
         }
     }
 
@@ -247,7 +247,11 @@ fun SubscriptionsScreen(
                                 }
                             }
                         } else {
-                            items(subsState.feedVideos, key = { it.url }) { video ->
+                            items(
+                                items = subsState.feedVideos,
+                                key = { it.url },
+                                contentType = { "video_card" }
+                            ) { video ->
                                 VideoCard(
                                     video = video,
                                     onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
