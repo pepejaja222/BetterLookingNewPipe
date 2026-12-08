@@ -39,7 +39,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbDown
@@ -54,6 +53,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -62,6 +63,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,23 +87,26 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.SafeBottomSheet
 import org.schabi.newpipe.ui.components.SafeOutlinedTextField
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.CommentItem
+import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.PlaylistItem
 import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoItem
 import org.schabi.newpipe.ui.data.VideoQualityOption
 import org.schabi.newpipe.ui.data.YouTubeAccountService
+
+private const val PLAYER_POOL_SIZE = 3
 
 class PersistentShortsState {
     var shorts by mutableStateOf<List<VideoItem>>(emptyList())
@@ -118,8 +123,7 @@ fun ShortsScreen(
     isActiveTab: Boolean,
     onOpenChannel: (String) -> Unit,
     onOpenDownloadSheet: (VideoDetails) -> Unit,
-    onPlayBackground: (StreamInfo) -> Unit,
-    onPlayPopup: (StreamInfo) -> Unit
+    onPlayBackground: (StreamInfo) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -136,9 +140,9 @@ fun ShortsScreen(
             .setReadTimeoutMs(8_000)
     }
 
-    // Pool de 2 ExoPlayers: uno reproduce el actual y el otro pre-bufferea el siguiente
+    // Pool de 3 ExoPlayers (anterior, actual y siguiente) con caché y seek rápido
     val playerPool = remember(context) {
-        List(3) {
+        List(PLAYER_POOL_SIZE) {
             MediaCacheManager.createFastExoPlayer(context, isShort = true).apply {
                 repeatMode = Player.REPEAT_MODE_ONE
                 playWhenReady = false
@@ -148,8 +152,8 @@ fun ShortsScreen(
 
     val loadedUrlBySlot = remember { mutableStateMapOf<Int, String>() }
     val detailsCache = remember { mutableStateMapOf<String, VideoDetails>() }
-    val firstFrameBySlot = remember { mutableStateMapOf(0 to false, 1 to false) }
-    val videoSizeBySlot = remember { mutableStateMapOf(0 to (0 to 0), 1 to (0 to 0)) }
+    val firstFrameBySlot = remember { mutableStateMapOf(0 to false, 1 to false, 2 to false) }
+    val videoSizeBySlot = remember { mutableStateMapOf(0 to (0 to 0), 1 to (0 to 0), 2 to (0 to 0)) }
 
     DisposableEffect(playerPool) {
         val listeners = playerPool.mapIndexed { slot, player ->
@@ -209,7 +213,9 @@ fun ShortsScreen(
             loadedUrlBySlot[slot] = watchUrl
             player.stop()
             player.clearMediaItems()
-            val factory = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+
+            val cachedFactory = MediaCacheManager.buildVideoDataSourceFactory(context, httpDataSourceFactory)
+            val factory = ProgressiveMediaSource.Factory(cachedFactory)
             val vSource = factory.createMediaSource(MediaItem.fromUri(chosen.videoUrl))
             val aUrl = chosen.audioUrl
             if (!aUrl.isNullOrBlank()) {
@@ -295,7 +301,9 @@ fun ShortsScreen(
             }
             shortsState.shorts.isEmpty() -> {
                 Column(
-                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
@@ -309,10 +317,9 @@ fun ShortsScreen(
             else -> {
                 val pagerState = rememberPagerState(pageCount = { shortsState.shorts.size })
                 val activeShort = shortsState.shorts.getOrNull(pagerState.currentPage)
-                val currentSlot = pagerState.currentPage % 2
-                val nextSlot = (pagerState.currentPage + 1) % 2
+                val currentSlot = pagerState.currentPage % PLAYER_POOL_SIZE
+                val nextSlot = (pagerState.currentPage + 1) % PLAYER_POOL_SIZE
                 val activeWatchUrl = activeShort?.let { NewPipeRepository.normalizeYouTubeWatchUrl(it.url) }.orEmpty()
-                val currentDetails = detailsCache[activeWatchUrl]
 
                 LaunchedEffect(pagerState.currentPage, isActiveTab, shortsState.shorts.size) {
                     val target = activeShort ?: return@LaunchedEffect
@@ -321,40 +328,48 @@ fun ShortsScreen(
                     isPausedByUser = false
                     currentRating = "NONE"
 
-                    // Pausar el otro reproductor y arrancar el actual (ya pre-buffereado)
-                    playerPool[nextSlot].pause()
+                    // Pausar todos los reproductores menos el actual
+                    playerPool.forEachIndexed { idx, p -> if (idx != currentSlot) p.pause() }
+
+                    // Reproducir el Short actual
                     launch {
                         prepareShortInSlot(currentSlot, target, autoPlay = true)
                         val det = detailsCache[activeWatchUrl]
                         val chUrl = det?.channelUrl?.ifBlank { target.channelUrl } ?: target.channelUrl
                         isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
                         NewPipeRepository.markVideoAsWatched(context, activeWatchUrl)
-                        val currentSlot = pagerState.currentPage % 3
-                        val nextSlot = (pagerState.currentPage + 1) % 3
-                        // Pausar el resto de slots
-                        playerPool.forEachIndexed { idx, p -> if (idx != currentSlot) p.pause() }
+                    }
 
-                        // Pre-cargar en disco los primeros 1.8 MB de N+1 y N+2 en paralelo
-                        listOf(1, 2).forEach { ahead ->
-                            shortsState.shorts.getOrNull(pagerState.currentPage + ahead)?.let { upcoming ->
-                                launch {
-                                    val det = detailsCache[NewPipeRepository.normalizeYouTubeWatchUrl(upcoming.url)]
-                                        ?: NewPipeRepository.loadVideoDetails(upcoming.url, context).getOrNull()
-                                            ?.also { detailsCache[NewPipeRepository.normalizeYouTubeWatchUrl(upcoming.url)] = it }
-                                    val opt = det?.let(::pickBestProgressiveOption) ?: return@launch
-                                    MediaCacheManager.precacheStreamChunk(context, httpDataSourceFactory, opt.videoUrl)
-                                    if (ahead == 1) prepareShortInSlot(nextSlot, upcoming, autoPlay = false)
+                    // Pre-descargar en disco los primeros 1.8 MB de N+1 y N+2 en paralelo
+                    listOf(1, 2).forEach { ahead ->
+                        shortsState.shorts.getOrNull(pagerState.currentPage + ahead)?.let { upcoming ->
+                            launch {
+                                val upWatchUrl = NewPipeRepository.normalizeYouTubeWatchUrl(upcoming.url)
+                                val det = detailsCache[upWatchUrl]
+                                    ?: NewPipeRepository.loadVideoDetails(upWatchUrl, context).getOrNull()
+                                        ?.also { detailsCache[upWatchUrl] = it }
+                                val opt = det?.let(::pickBestProgressiveOption) ?: return@launch
+
+                                MediaCacheManager.precacheStreamChunk(context, httpDataSourceFactory, opt.videoUrl)
+                                opt.audioUrl?.takeIf { it.isNotBlank() }?.let { audioUrl ->
+                                    MediaCacheManager.precacheStreamChunk(
+                                        context = context,
+                                        upstreamFactory = httpDataSourceFactory,
+                                        url = audioUrl,
+                                        bytesToCache = 400_000L
+                                    )
+                                }
+
+                                if (ahead == 1) {
+                                    prepareShortInSlot(nextSlot, upcoming, autoPlay = false)
                                 }
                             }
                         }
-
-                    // Pre-bufferear INMEDIATAMENTE el siguiente Short en el segundo ExoPlayer
-                    shortsState.shorts.getOrNull(pagerState.currentPage + 1)?.let { nextShort ->
-                        launch { prepareShortInSlot(nextSlot, nextShort, autoPlay = false) }
                     }
-                    // Y pre-extraer en caché los metadatos del Short +2
-                    shortsState.shorts.getOrNull(pagerState.currentPage + 2)?.let { plusTwo ->
-                        launch { NewPipeRepository.prefetchVideoDetails(plusTwo.url) }
+
+                    // Pre-extraer metadatos del Short +3
+                    shortsState.shorts.getOrNull(pagerState.currentPage + 3)?.let { plusThree ->
+                        launch { NewPipeRepository.prefetchVideoDetails(plusThree.url) }
                     }
 
                     if (pagerState.currentPage >= shortsState.shorts.size - 4) {
@@ -368,7 +383,7 @@ fun ShortsScreen(
                 ) { pageIdx ->
                     val shortItem = shortsState.shorts[pageIdx]
                     val isCurrentPage = pageIdx == pagerState.currentPage
-                    val slot = pageIdx % 2
+                    val slot = pageIdx % PLAYER_POOL_SIZE
                     val player = playerPool[slot]
                     val hasFrame = firstFrameBySlot[slot] == true
                     val (vw, vh) = videoSizeBySlot[slot] ?: (0 to 0)
@@ -436,7 +451,9 @@ fun ShortsScreen(
                         if (isCurrentPage && !hasFrame) {
                             CircularProgressIndicator(
                                 color = Color.White,
-                                modifier = Modifier.size(38.dp).align(Alignment.Center)
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .align(Alignment.Center)
                             )
                         }
 
@@ -444,7 +461,9 @@ fun ShortsScreen(
                             Surface(
                                 shape = CircleShape,
                                 color = Color.Black.copy(alpha = 0.55f),
-                                modifier = Modifier.size(64.dp).align(Alignment.Center)
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .align(Alignment.Center)
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.PlayArrow,
@@ -499,7 +518,9 @@ fun ShortsScreen(
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 20.dp)
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 12.dp, bottom = 28.dp)
                         ) {
                             if (isGoogleAccount) {
                                 ShortSideButton(
@@ -586,7 +607,7 @@ fun ShortsScreen(
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
-                                .padding(start = 16.dp, end = 86.dp, bottom = 22.dp)
+                                .padding(start = 16.dp, end = 86.dp, bottom = 30.dp)
                         ) {
                             val channelName = pageDetails?.channelName ?: shortItem.channel
                             val channelUrl = pageDetails?.channelUrl?.ifBlank { shortItem.channelUrl } ?: shortItem.channelUrl
@@ -644,7 +665,10 @@ fun ShortsScreen(
                                         ),
                                         shape = CircleShape
                                     ) {
-                                        Text(if (isSubscribed) "Suscrito" else "Suscribirse", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = if (isSubscribed) "Suscrito" else "Suscribirse",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
                                     }
                                 }
                             }
@@ -657,12 +681,27 @@ fun ShortsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+
+                        // Barra de deslizamiento estilo YouTube solo para Shorts de más de 15 segundos
+                        if (isCurrentPage) {
+                            ShortProgressScrubber(
+                                player = player,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                 }
 
                 if (showCommentsSheet && activeShort != null) {
                     SafeBottomSheet(onDismiss = { showCommentsSheet = false }) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                        ) {
                             Text("Comentarios", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             Spacer(modifier = Modifier.height(8.dp))
                             if (isGoogleAccount) {
@@ -681,7 +720,11 @@ fun ShortsScreen(
                                             commentDraft = ""
                                             scope.launch {
                                                 val ok = YouTubeAccountService.postCommentWithAccount(context, activeShort.url, text)
-                                                Toast.makeText(context, if (ok) "Comentario publicado" else "Error al publicar", Toast.LENGTH_SHORT).show()
+                                                Toast.makeText(
+                                                    context,
+                                                    if (ok) "Comentario publicado" else "Error al publicar",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
                                             }
                                         }
                                     ) { Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Enviar") }
@@ -689,7 +732,12 @@ fun ShortsScreen(
                                 Spacer(modifier = Modifier.height(8.dp))
                             }
                             if (isLoadingComments) {
-                                Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     CircularProgressIndicator()
                                 }
                             } else if (commentsList.isEmpty()) {
@@ -711,7 +759,11 @@ fun ShortsScreen(
 
                 if (showMoreOptionsSheet && activeShort != null) {
                     SafeBottomSheet(onDismiss = { showMoreOptionsSheet = false }) {
-                        Column(modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 16.dp)
+                        ) {
                             ListItem(
                                 headlineContent = { Text("Reproducir en segundo plano") },
                                 leadingContent = { Icon(Icons.Default.Headphones, null) },
@@ -726,24 +778,13 @@ fun ShortsScreen(
                                 }
                             )
                             ListItem(
-                                headlineContent = { Text("Reproducir en ventana emergente") },
-                                leadingContent = { Icon(Icons.Default.PictureInPictureAlt, null) },
-                                modifier = Modifier.clickable {
-                                    scope.launch {
-                                        NewPipeRepository.getStreamInfo(activeShort.url).onSuccess {
-                                            showMoreOptionsSheet = false
-                                            playerPool.forEach { p -> p.pause() }
-                                            onPlayPopup(it)
-                                        }
-                                    }
-                                }
-                            )
-                            ListItem(
                                 headlineContent = { Text("Abrir en el navegador") },
                                 leadingContent = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
                                 modifier = Modifier.clickable {
                                     showMoreOptionsSheet = false
-                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(activeShort.url))) }
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(activeShort.url)))
+                                    }
                                 }
                             )
                         }
@@ -801,6 +842,67 @@ fun ShortsScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ShortProgressScrubber(
+    player: ExoPlayer,
+    modifier: Modifier = Modifier
+) {
+    var posMs by remember { mutableLongStateOf(0L) }
+    var durMs by remember { mutableLongStateOf(0L) }
+    var scrubbing by remember { mutableStateOf(false) }
+    var scrubMs by remember { mutableLongStateOf(0L) }
+
+    LaunchedEffect(player) {
+        while (true) {
+            durMs = player.duration.coerceAtLeast(0L)
+            if (!scrubbing) posMs = player.currentPosition.coerceAtLeast(0L)
+            delay(150L)
+        }
+    }
+
+    if (durMs > 15_000L) {
+        Column(modifier = modifier) {
+            if (scrubbing) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.Black.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 4.dp)
+                ) {
+                    Text(
+                        text = "${scrubMs / 1000}s / ${durMs / 1000}s",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            Slider(
+                value = (if (scrubbing) scrubMs else posMs).toFloat().coerceIn(0f, durMs.toFloat()),
+                onValueChange = {
+                    scrubbing = true
+                    scrubMs = it.toLong()
+                },
+                onValueChangeFinished = {
+                    player.seekTo(scrubMs)
+                    posMs = scrubMs
+                    scrubbing = false
+                },
+                valueRange = 0f..durMs.toFloat(),
+                colors = SliderDefaults.colors(
+                    thumbColor = if (scrubbing) Color.White else Color.Transparent,
+                    activeTrackColor = Color(0xFFFF0033),
+                    inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (scrubbing) 24.dp else 14.dp)
+            )
         }
     }
 }
