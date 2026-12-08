@@ -77,7 +77,8 @@ open class App :
 
     override fun onCreate() {
         super.onCreate()
-
+        com.google.android.material.color.DynamicColors.applyToActivitiesIfAvailable(this);
+        
         instance = this
 
         if (ProcessPhoenix.isPhoenixProcess(this)) {
