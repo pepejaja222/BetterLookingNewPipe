@@ -51,7 +51,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,6 +86,7 @@ import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.SafeBottomSheet
+import org.schabi.newpipe.ui.components.SafeOutlinedTextField
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.CommentItem
 import org.schabi.newpipe.ui.data.NewPipeRepository
