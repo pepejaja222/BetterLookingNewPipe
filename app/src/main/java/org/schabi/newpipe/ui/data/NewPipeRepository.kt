@@ -1,18 +1,82 @@
 package org.schabi.newpipe.ui.data
 
+import android.content.Context
+import android.os.Build
+import android.text.Html
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.schabi.newpipe.NewPipeDatabase
+import org.schabi.newpipe.database.subscription.SubscriptionEntity
 import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.channel.ChannelInfo
+import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
+import org.schabi.newpipe.extractor.comments.CommentsInfo
+import org.schabi.newpipe.extractor.comments.CommentsInfoItem
+import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.util.Locale
 
 data class VideoItem(
     val title: String,
     val channel: String,
+    val channelUrl: String,
     val views: String,
     val duration: String,
     val thumbnailUrl: String,
     val url: String
+)
+
+data class VideoQualityOption(
+    val label: String,
+    val videoUrl: String,
+    val audioUrl: String? = null
+)
+
+data class VideoDetails(
+    val title: String,
+    val channelName: String,
+    val channelUrl: String,
+    val channelAvatarUrl: String,
+    val viewsText: String,
+    val likesText: String,
+    val uploadDate: String,
+    val description: String,
+    val thumbnailUrl: String,
+    val url: String,
+    val qualities: List<VideoQualityOption>,
+    val relatedVideos: List<VideoItem>,
+    val rawStreamInfo: StreamInfo
+)
+
+data class CommentItem(
+    val author: String,
+    val avatarUrl: String,
+    val text: String,
+    val likesText: String,
+    val dateText: String
+)
+
+data class ChannelDetails(
+    val name: String,
+    val url: String,
+    val avatarUrl: String,
+    val bannerUrl: String,
+    val subscribersText: String,
+    val description: String,
+    val videos: List<VideoItem>
+)
+
+data class SubscriptionItem(
+    val serviceId: Int,
+    val name: String,
+    val url: String,
+    val avatarUrl: String,
+    val subscribersText: String
+)
+
+data class PlaylistItem(
+    val id: Long,
+    val name: String
 )
 
 object NewPipeRepository {
@@ -37,16 +101,239 @@ object NewPipeRepository {
         }
     }
 
+    suspend fun loadVideoDetails(videoUrl: String): Result<VideoDetails> = withContext(Dispatchers.IO) {
+        runCatching {
+            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+            val bestAudioUrl = info.audioStreams
+                .filter { it.content.isNotBlank() }
+                .maxByOrNull { it.averageBitrate }
+                ?.content
+
+            val qualities = mutableListOf<VideoQualityOption>()
+
+            if (!info.hlsUrl.isNullOrBlank()) {
+                qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
+            }
+
+            info.videoStreams
+                .filter { it.content.isNotBlank() }
+                .distinctBy { it.resolution }
+                .sortedByDescending { parseResolution(it.resolution) }
+                .forEach { stream ->
+                    qualities.add(VideoQualityOption(stream.resolution, stream.content, null))
+                }
+
+            if (bestAudioUrl != null) {
+                info.videoOnlyStreams
+                    .filter { it.content.isNotBlank() }
+                    .distinctBy { it.resolution }
+                    .sortedByDescending { parseResolution(it.resolution) }
+                    .forEach { stream ->
+                        val label = "${stream.resolution} HD"
+                        if (qualities.none { it.label == stream.resolution }) {
+                            qualities.add(VideoQualityOption(label, stream.content, bestAudioUrl))
+                        }
+                    }
+            }
+
+            VideoDetails(
+                title = info.name ?: "Sin título",
+                channelName = info.uploaderName ?: "Canal desconocido",
+                channelUrl = info.uploaderUrl.orEmpty(),
+                channelAvatarUrl = info.uploaderAvatars.lastOrNull()?.url.orEmpty(),
+                viewsText = formatViews(info.viewCount),
+                likesText = formatCount(info.likeCount),
+                uploadDate = info.textualUploadDate.orEmpty(),
+                description = cleanHtml(info.description?.content),
+                thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
+                url = info.url ?: videoUrl,
+                qualities = qualities,
+                relatedVideos = info.relatedItems
+                    .filterIsInstance<StreamInfoItem>()
+                    .map { it.toVideoItem() },
+                rawStreamInfo = info
+            )
+        }
+    }
+
+    suspend fun loadComments(videoUrl: String): Result<List<CommentItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, videoUrl)
+            commentsInfo.relatedItems
+                .filterIsInstance<CommentsInfoItem>()
+                .map { item ->
+                    CommentItem(
+                        author = item.uploaderName ?: "Usuario",
+                        avatarUrl = item.uploaderAvatars.lastOrNull()?.url.orEmpty(),
+                        text = cleanHtml(item.commentText?.content),
+                        likesText = formatCount(item.likeCount.toLong()),
+                        dateText = item.textualUploadDate.orEmpty()
+                    )
+                }
+        }
+    }
+
+    suspend fun loadChannel(channelUrl: String): Result<ChannelDetails> = withContext(Dispatchers.IO) {
+        runCatching {
+            val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
+            val videos = info.tabs.firstOrNull()?.let { firstTab ->
+                runCatching {
+                    ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
+                        .relatedItems
+                        .filterIsInstance<StreamInfoItem>()
+                        .map { it.toVideoItem() }
+                }.getOrDefault(emptyList())
+            }.orEmpty()
+
+            ChannelDetails(
+                name = info.name ?: "Canal",
+                url = info.url ?: channelUrl,
+                avatarUrl = info.avatars.lastOrNull()?.url.orEmpty(),
+                bannerUrl = info.banners.lastOrNull()?.url.orEmpty(),
+                subscribersText = formatSubscribers(info.subscriberCount),
+                description = cleanHtml(info.description),
+                videos = videos
+            )
+        }
+    }
+
+    suspend fun getSubscriptions(context: Context): Result<List<SubscriptionItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
+                dao.all.blockingFirst(emptyList()).map { entity ->
+                    SubscriptionItem(
+                        serviceId = entity.serviceId,
+                        name = entity.name ?: "Canal",
+                        url = entity.url.orEmpty(),
+                        avatarUrl = entity.avatarUrl.orEmpty(),
+                        subscribersText = formatSubscribers(entity.subscriberCount ?: -1L)
+                    )
+                }
+            }
+        }
+
+    suspend fun loadSubscriptionsFeed(
+        context: Context
+    ): Result<Pair<List<SubscriptionItem>, List<VideoItem>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val subs = getSubscriptions(context).getOrDefault(emptyList())
+            val feedVideos = mutableListOf<VideoItem>()
+
+            // Carga los videos recientes de los primeros 8 canales suscritos sin saturar la red
+            subs.take(8).forEach { sub ->
+                if (sub.url.isNotBlank()) {
+                    runCatching {
+                        val info = ChannelInfo.getInfo(ServiceList.YouTube, sub.url)
+                        val tab = info.tabs.firstOrNull() ?: return@runCatching
+                        val items = ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
+                            .relatedItems
+                            .filterIsInstance<StreamInfoItem>()
+                            .take(4)
+                            .map { it.toVideoItem() }
+                        feedVideos.addAll(items)
+                    }
+                }
+            }
+            Pair(subs, feedVideos)
+        }
+    }
+
+    suspend fun isSubscribed(context: Context, channelUrl: String): Boolean =
+        withContext(Dispatchers.IO) {
+            if (channelUrl.isBlank()) return@withContext false
+            runCatching {
+                val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
+                dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
+                    .blockingFirst(emptyList())
+                    .isNotEmpty()
+            }.getOrDefault(false)
+        }
+
+    suspend fun toggleSubscription(
+        context: Context,
+        channelName: String,
+        channelUrl: String,
+        channelAvatarUrl: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
+            val existing = dao.getSubscription(ServiceList.YouTube.serviceId, channelUrl)
+                .blockingFirst(emptyList())
+
+            if (existing.isNotEmpty()) {
+                dao.delete(existing)
+                false
+            } else {
+                val entity = SubscriptionEntity().apply {
+                    serviceId = ServiceList.YouTube.serviceId
+                    url = channelUrl
+                    name = channelName
+                    avatarUrl = channelAvatarUrl.ifBlank { null }
+                }
+                dao.insert(entity)
+                true
+            }
+        }
+    }
+
+    suspend fun getHistory(context: Context): Result<List<VideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val dao = NewPipeDatabase.getInstance(context).streamHistoryDAO()
+                dao.history.blockingFirst(emptyList())
+                    .map { it.toStreamInfoItem().toVideoItem() }
+            }
+        }
+
+    suspend fun getPlaylists(context: Context): Result<List<PlaylistItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val dao = NewPipeDatabase.getInstance(context).playlistDAO()
+                dao.all.blockingFirst(emptyList()).map { entity ->
+                    PlaylistItem(
+                        id = entity.uid,
+                        name = entity.name ?: "Lista sin nombre"
+                    )
+                }
+            }
+        }
+
+    suspend fun getPlaylistVideos(
+        context: Context,
+        playlistId: Long
+    ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val dao = NewPipeDatabase.getInstance(context).playlistStreamDAO()
+            dao.getOrderedStreamsOf(playlistId).blockingFirst(emptyList())
+                .map { it.toStreamInfoItem().toVideoItem() }
+        }
+    }
+
     private fun StreamInfoItem.toVideoItem(): VideoItem {
         val bestThumb = thumbnails.lastOrNull()?.url.orEmpty()
         return VideoItem(
             title = name ?: "Sin título",
             channel = uploaderName ?: "Canal desconocido",
+            channelUrl = uploaderUrl.orEmpty(),
             views = formatViews(viewCount),
             duration = formatDuration(duration),
             thumbnailUrl = bestThumb,
-            url = url ?: ""
+            url = url.orEmpty()
         )
+    }
+
+    private fun parseResolution(res: String): Int =
+        res.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+
+    private fun cleanHtml(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            Html.fromHtml(raw, Html.FROM_HTML_MODE_COMPACT).toString().trim()
+        } else {
+            @Suppress("DEPRECATION")
+            Html.fromHtml(raw).toString().trim()
+        }
     }
 
     private fun formatDuration(seconds: Long): String {
@@ -66,5 +353,19 @@ object NewPipeRepository {
         views >= 1_000_000 -> String.format(Locale.US, "%.1fM vistas", views / 1_000_000.0)
         views >= 1_000 -> String.format(Locale.US, "%.1fk vistas", views / 1_000.0)
         else -> "$views vistas"
+    }
+
+    private fun formatCount(count: Long): String = when {
+        count < 0 -> ""
+        count >= 1_000_000 -> String.format(Locale.US, "%.1fM", count / 1_000_000.0)
+        count >= 1_000 -> String.format(Locale.US, "%.1fk", count / 1_000.0)
+        else -> count.toString()
+    }
+
+    private fun formatSubscribers(count: Long): String = when {
+        count < 0 -> ""
+        count >= 1_000_000 -> String.format(Locale.US, "%.2fM suscriptores", count / 1_000_000.0)
+        count >= 1_000 -> String.format(Locale.US, "%.1fk suscriptores", count / 1_000.0)
+        else -> "$count suscriptores"
     }
 }
