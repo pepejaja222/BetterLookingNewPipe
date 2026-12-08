@@ -78,8 +78,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
@@ -132,7 +135,7 @@ fun ShortsScreen(
 
     var isPausedByUser by remember { mutableStateOf(false) }
     var currentDetails by remember { mutableStateOf<VideoDetails?>(null) }
-    var currentRating by remember { mutableStateOf("NONE") } // LIKE, DISLIKE, NONE
+    var currentRating by remember { mutableStateOf("NONE") }
     var isSubscribed by remember { mutableStateOf(false) }
 
     var showCommentsSheet by remember { mutableStateOf(false) }
@@ -162,33 +165,39 @@ fun ShortsScreen(
     fun loadInitialShorts() {
         if (shortsState.isLoading) return
         scope.launch {
-            shortsState.isLoading = true
-            shortsState.errorMessage = null
-            NewPipeRepository.loadShortsFeedPage(context, pageIndex = 0, existingUrls = emptySet())
-                .onSuccess { items ->
-                    shortsState.shorts = items
-                    shortsState.pageIndex = 1
-                }
-                .onFailure { err ->
-                    shortsState.errorMessage = err.localizedMessage ?: "No se pudieron cargar los Shorts"
-                }
-            shortsState.isLoading = false
+            try {
+                shortsState.isLoading = true
+                shortsState.errorMessage = null
+                NewPipeRepository.loadShortsFeedPage(context, pageIndex = 0, existingUrls = emptySet())
+                    .onSuccess { items ->
+                        shortsState.shorts = items
+                        shortsState.pageIndex = 1
+                    }
+                    .onFailure { err ->
+                        shortsState.errorMessage = err.localizedMessage ?: "No se pudieron cargar los Shorts"
+                    }
+            } finally {
+                shortsState.isLoading = false
+            }
         }
     }
 
     fun loadMoreShorts() {
         if (shortsState.isLoadingMore || shortsState.isLoading) return
         scope.launch {
-            shortsState.isLoadingMore = true
-            val existing = shortsState.shorts.map { it.url }.toSet()
-            NewPipeRepository.loadShortsFeedPage(context, pageIndex = shortsState.pageIndex, existingUrls = existing)
-                .onSuccess { more ->
-                    if (more.isNotEmpty()) {
-                        shortsState.shorts = (shortsState.shorts + more).distinctBy { it.url }
-                        shortsState.pageIndex += 1
+            try {
+                shortsState.isLoadingMore = true
+                val existing = shortsState.shorts.map { it.url }.toSet()
+                NewPipeRepository.loadShortsFeedPage(context, pageIndex = shortsState.pageIndex, existingUrls = existing)
+                    .onSuccess { more ->
+                        if (more.isNotEmpty()) {
+                            shortsState.shorts = (shortsState.shorts + more).distinctBy { it.url }
+                            shortsState.pageIndex += 1
+                        }
                     }
-                }
-            shortsState.isLoadingMore = false
+            } finally {
+                shortsState.isLoadingMore = false
+            }
         }
     }
 
@@ -224,7 +233,25 @@ fun ShortsScreen(
                     }
                 }
             }
-            shortsState.shorts.isNotEmpty() -> {
+            shortsState.shorts.isEmpty() -> {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = "No se encontraron Shorts disponibles",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = { loadInitialShorts() }) {
+                        Text("Reintentar")
+                    }
+                }
+            }
+            else -> {
                 val pagerState = rememberPagerState(pageCount = { shortsState.shorts.size })
                 val activeShort = shortsState.shorts.getOrNull(pagerState.currentPage)
 
@@ -249,12 +276,24 @@ fun ShortsScreen(
                             currentDetails = details
                             val chUrl = details.channelUrl.ifBlank { target.channelUrl }
                             isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
-                            val streamUrl = details.qualities.firstOrNull {
-                                it.audioUrl == null && (it.label.contains("720") || it.label.contains("480"))
-                            }?.videoUrl ?: details.qualities.firstOrNull { it.audioUrl == null }?.videoUrl
 
-                            if (!streamUrl.isNullOrBlank()) {
-                                shortsPlayer.setMediaItem(MediaItem.fromUri(streamUrl))
+                            val chosen = details.qualities.firstOrNull {
+                                it.label.contains("720") || it.label.contains("480")
+                            } ?: details.qualities.firstOrNull()
+
+                            if (chosen != null && chosen.videoUrl.isNotBlank()) {
+                                val dataSourceFactory = DefaultHttpDataSource.Factory()
+                                    .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")
+                                val audioUrl = chosen.audioUrl
+                                if (!audioUrl.isNullOrBlank()) {
+                                    val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                                        .createMediaSource(MediaItem.fromUri(chosen.videoUrl))
+                                    val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                                        .createMediaSource(MediaItem.fromUri(audioUrl))
+                                    shortsPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
+                                } else {
+                                    shortsPlayer.setMediaItem(MediaItem.fromUri(chosen.videoUrl))
+                                }
                                 shortsPlayer.prepare()
                                 if (isActiveTab) shortsPlayer.play()
                             }
@@ -287,6 +326,13 @@ fun ShortsScreen(
                                 }
                             }
                     ) {
+                        AsyncImage(
+                            model = shortItem.thumbnailUrl,
+                            contentDescription = shortItem.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
                         if (isCurrentPage) {
                             AndroidView(
                                 factory = { ctx ->
@@ -301,13 +347,6 @@ fun ShortsScreen(
                                         view.player = shortsPlayer
                                     }
                                 },
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else {
-                            AsyncImage(
-                                model = shortItem.thumbnailUrl,
-                                contentDescription = shortItem.title,
-                                contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -329,7 +368,6 @@ fun ShortsScreen(
                             }
                         }
 
-                        // Degradado inferior para legibilidad Material 3
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -342,7 +380,6 @@ fun ShortsScreen(
                                 )
                         )
 
-                        // Cabecera superior con estado de cuenta
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -384,7 +421,6 @@ fun ShortsScreen(
                             }
                         }
 
-                        // Barra lateral derecha de acciones (Google vs Local)
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -494,7 +530,6 @@ fun ShortsScreen(
                             )
                         }
 
-                        // Información del canal y título abajo a la izquierda
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
@@ -595,7 +630,6 @@ fun ShortsScreen(
                     }
                 }
 
-                // Hoja de comentarios (con caja para comentar si la cuenta de Google está activa)
                 if (showCommentsSheet && activeShort != null) {
                     SafeBottomSheet(onDismiss = { showCommentsSheet = false }) {
                         Column(
@@ -616,12 +650,11 @@ fun ShortsScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     SafeOutlinedTextField(
-                                        value = newPlaylistName,
-                                        onValueChange = { newPlaylistName = it },
-                                        label = "Nueva lista",
-                                        placeholder = "Nombre de la lista...",
+                                        value = commentDraft,
+                                        onValueChange = { commentDraft = it },
+                                        placeholder = "Añade un comentario público...",
                                         singleLine = true,
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier.weight(1f)
                                     )
                                     IconButton(
                                         enabled = commentDraft.isNotBlank(),
@@ -690,7 +723,6 @@ fun ShortsScreen(
                     }
                 }
 
-                // Hoja de opciones extra de NewPipe para el Short actual
                 if (showMoreOptionsSheet && activeShort != null) {
                     SafeBottomSheet(onDismiss = { showMoreOptionsSheet = false }) {
                         Column(
