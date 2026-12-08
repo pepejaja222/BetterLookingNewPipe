@@ -754,10 +754,11 @@ fun ShortsScreen(
                         title = { Text("Guardar en lista local") },
                         text = {
                             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                                OutlinedTextField(
+                                SafeOutlinedTextField(
                                     value = newPlaylistName,
                                     onValueChange = { newPlaylistName = it },
-                                    label = { Text("Nueva lista") },
+                                    label = "Nueva lista",
+                                    placeholder = "Nombre de la lista...",
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
