@@ -12,10 +12,8 @@ import androidx.compose.runtime.setValue
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import org.schabi.newpipe.download.DownloadActivity
 import org.schabi.newpipe.download.DownloadDialog
 import org.schabi.newpipe.player.playqueue.SinglePlayQueue
-import org.schabi.newpipe.settings.SettingsActivity
 import org.schabi.newpipe.ui.screens.NewPipeApp
 import org.schabi.newpipe.util.NavigationHelper
 
@@ -27,7 +25,7 @@ class NewMainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        val incomingUrl = intent?.dataString
+        val incomingUrl = intent?.dataString ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
 
         setContent {
             NewPipeApp(
@@ -58,12 +56,6 @@ class NewMainActivity : AppCompatActivity() {
                         putExtra(Intent.EXTRA_TEXT, url)
                     }
                     startActivity(Intent.createChooser(shareIntent, "Compartir video"))
-                },
-                onOpenDownloads = {
-                    startActivity(Intent(this, DownloadActivity::class.java))
-                },
-                onOpenAdvancedSettings = {
-                    startActivity(Intent(this, SettingsActivity::class.java))
                 }
             )
         }
