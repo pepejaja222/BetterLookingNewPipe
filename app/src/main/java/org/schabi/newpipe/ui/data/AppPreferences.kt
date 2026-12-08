@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.schabi.newpipe.ui.theme.AppColorPalette
 import org.schabi.newpipe.ui.theme.ThemeMode
+import java.util.Locale
 
 enum class FeedRefreshInterval(val label: String, val intervalMillis: Long) {
     NEVER("Manual", 0L),
@@ -14,7 +15,7 @@ enum class FeedRefreshInterval(val label: String, val intervalMillis: Long) {
 
 data class YouTubeAccountProfile(
     val name: String,
-    val handle: String,
+    val email: String,
     val avatarUrl: String,
     val cookies: String
 )
@@ -24,9 +25,38 @@ object AppPreferences {
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
 
+    private fun safeString(context: Context, key: String, default: String): String {
+        val raw = runCatching { prefs(context).all[key] }.getOrNull() ?: return default
+        return when (raw) {
+            is String -> raw
+            is Float -> String.format(Locale.US, "%.2fx", raw).replace(".00x", ".0x")
+            is Number -> raw.toString()
+            else -> default
+        }
+    }
+
+    private fun safeInt(context: Context, key: String, default: Int): Int {
+        val raw = runCatching { prefs(context).all[key] }.getOrNull() ?: return default
+        return when (raw) {
+            is Int -> raw
+            is Number -> raw.toInt()
+            is String -> raw.toIntOrNull() ?: default
+            else -> default
+        }
+    }
+
+    private fun safeBoolean(context: Context, key: String, default: Boolean): Boolean {
+        val raw = runCatching { prefs(context).all[key] }.getOrNull() ?: return default
+        return when (raw) {
+            is Boolean -> raw
+            is String -> raw.toBooleanStrictOrNull() ?: default
+            else -> default
+        }
+    }
+
     // --- Tema y colores ---
     fun getThemeMode(context: Context): ThemeMode {
-        val raw = prefs(context).getString("m3_theme_mode", ThemeMode.SYSTEM.name)
+        val raw = safeString(context, "m3_theme_mode", ThemeMode.SYSTEM.name)
         return ThemeMode.entries.firstOrNull { it.name == raw } ?: ThemeMode.SYSTEM
     }
 
@@ -35,14 +65,14 @@ object AppPreferences {
     }
 
     fun isDynamicColorEnabled(context: Context): Boolean =
-        prefs(context).getBoolean("m3_dynamic_color", false)
+        safeBoolean(context, "m3_dynamic_color", false)
 
     fun setDynamicColorEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean("m3_dynamic_color", enabled).apply()
     }
 
     fun getColorPalette(context: Context): AppColorPalette {
-        val id = prefs(context).getString("m3_color_palette", AppColorPalette.CRIMSON.id)
+        val id = safeString(context, "m3_color_palette", AppColorPalette.CRIMSON.id)
         return AppColorPalette.entries.firstOrNull { it.id == id } ?: AppColorPalette.CRIMSON
     }
 
@@ -50,18 +80,39 @@ object AppPreferences {
         prefs(context).edit().putString("m3_color_palette", palette.id).apply()
     }
 
-    // --- Cuenta Local vs YouTube ---
+    // --- Shorts ---
+    fun areShortsEnabled(context: Context): Boolean =
+        safeBoolean(context, "m3_shorts_enabled", true)
+
+    fun setShortsEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("m3_shorts_enabled", enabled).apply()
+    }
+
+    fun isShortsTabVisible(context: Context): Boolean =
+        safeBoolean(context, "m3_shorts_tab_visible", true)
+
+    fun setShortsTabVisible(context: Context, visible: Boolean) {
+        prefs(context).edit().putBoolean("m3_shorts_tab_visible", visible).apply()
+    }
+
+    fun isShortsAutoAdvanceEnabled(context: Context): Boolean =
+        safeBoolean(context, "m3_shorts_auto_advance", false)
+
+    fun setShortsAutoAdvanceEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean("m3_shorts_auto_advance", enabled).apply()
+    }
+
+    // --- Cuenta Local vs Google / YouTube ---
     fun isYouTubeAccountLoggedIn(context: Context): Boolean =
-        prefs(context).getBoolean("yt_account_logged_in", false)
+        safeBoolean(context, "yt_account_logged_in", false)
 
     fun getYouTubeAccount(context: Context): YouTubeAccountProfile? {
-        val p = prefs(context)
-        if (!p.getBoolean("yt_account_logged_in", false)) return null
+        if (!isYouTubeAccountLoggedIn(context)) return null
         return YouTubeAccountProfile(
-            name = p.getString("yt_account_name", "Cuenta de YouTube") ?: "Cuenta de YouTube",
-            handle = p.getString("yt_account_handle", "") ?: "",
-            avatarUrl = p.getString("yt_account_avatar", "") ?: "",
-            cookies = p.getString("yt_account_cookies", "") ?: ""
+            name = safeString(context, "yt_account_name", "Cuenta de Google"),
+            email = safeString(context, "yt_account_email", ""),
+            avatarUrl = safeString(context, "yt_account_avatar", ""),
+            cookies = safeString(context, "yt_account_cookies", "")
         )
     }
 
@@ -69,7 +120,7 @@ object AppPreferences {
         prefs(context).edit()
             .putBoolean("yt_account_logged_in", true)
             .putString("yt_account_name", profile.name)
-            .putString("yt_account_handle", profile.handle)
+            .putString("yt_account_email", profile.email)
             .putString("yt_account_avatar", profile.avatarUrl)
             .putString("yt_account_cookies", profile.cookies)
             .apply()
@@ -79,57 +130,74 @@ object AppPreferences {
         prefs(context).edit()
             .putBoolean("yt_account_logged_in", false)
             .remove("yt_account_name")
-            .remove("yt_account_handle")
+            .remove("yt_account_email")
             .remove("yt_account_avatar")
             .remove("yt_account_cookies")
             .apply()
     }
 
     fun isSyncAccountCookiesEnabled(context: Context): Boolean =
-        prefs(context).getBoolean("yt_account_sync_cookies", true)
+        safeBoolean(context, "yt_account_sync_cookies", true)
 
     fun setSyncAccountCookiesEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean("yt_account_sync_cookies", enabled).apply()
     }
 
-    // --- Video y Audio (NewPipe original) ---
+    // --- Video y Audio ---
     fun getPreferredQuality(context: Context): String =
-        prefs(context).getString("default_resolution_key", "1080p") ?: "1080p"
+        safeString(context, "default_resolution_key", "1080p")
 
     fun setPreferredQuality(context: Context, quality: String) {
         prefs(context).edit().putString("default_resolution_key", quality).apply()
     }
 
     fun getMobileQuality(context: Context): String =
-        prefs(context).getString("default_mobile_resolution_key", "480p") ?: "480p"
+        safeString(context, "default_mobile_resolution_key", "480p")
 
     fun setMobileQuality(context: Context, quality: String) {
         prefs(context).edit().putString("default_mobile_resolution_key", quality).apply()
     }
 
     fun getVideoFormat(context: Context): String =
-        prefs(context).getString("default_video_format_key", "MPEG_4") ?: "MPEG_4"
+        safeString(context, "default_video_format_key", "MPEG_4")
 
     fun setVideoFormat(context: Context, format: String) {
         prefs(context).edit().putString("default_video_format_key", format).apply()
     }
 
     fun getAudioFormat(context: Context): String =
-        prefs(context).getString("default_audio_format_key", "M4A") ?: "M4A"
+        safeString(context, "default_audio_format_key", "M4A")
 
     fun setAudioFormat(context: Context, format: String) {
         prefs(context).edit().putString("default_audio_format_key", format).apply()
     }
 
-    fun getDefaultPlaybackSpeed(context: Context): String =
-        prefs(context).getString("playback_speed_key", "1.0x") ?: "1.0x"
+    fun getDefaultPlaybackSpeed(context: Context): String {
+        val raw = runCatching { prefs(context).all["playback_speed_key"] }.getOrNull()
+        return when (raw) {
+            is Float -> formatSpeed(raw)
+            is Number -> formatSpeed(raw.toFloat())
+            is String -> if (raw.endsWith("x")) raw else "${raw}x"
+            else -> "1.0x"
+        }
+    }
 
     fun setDefaultPlaybackSpeed(context: Context, speed: String) {
-        prefs(context).edit().putString("playback_speed_key", speed).apply()
+        val numeric = speed.removeSuffix("x").toFloatOrNull() ?: 1.0f
+        prefs(context).edit().putFloat("playback_speed_key", numeric).apply()
+    }
+
+    private fun formatSpeed(value: Float): String {
+        val clean = if (value % 1.0f == 0f) {
+            String.format(Locale.US, "%.1fx", value)
+        } else {
+            String.format(Locale.US, "%sx", value.toString().trimEnd('0').trimEnd('.'))
+        }
+        return clean
     }
 
     fun getPlayerOrientation(context: Context): String =
-        prefs(context).getString("screen_orientation_key", "Automática") ?: "Automática"
+        safeString(context, "screen_orientation_key", "Automática")
 
     fun setPlayerOrientation(context: Context, value: String) {
         prefs(context).edit().putString("screen_orientation_key", value).apply()
@@ -137,14 +205,14 @@ object AppPreferences {
 
     // --- Contenido y Región ---
     fun getContentCountry(context: Context): String =
-        prefs(context).getString("content_country_key", "ES") ?: "ES"
+        safeString(context, "content_country_key", "ES")
 
     fun setContentCountry(context: Context, country: String) {
         prefs(context).edit().putString("content_country_key", country).apply()
     }
 
     fun getContentLanguage(context: Context): String =
-        prefs(context).getString("content_language_key", "es") ?: "es"
+        safeString(context, "content_language_key", "es")
 
     fun setContentLanguage(context: Context, lang: String) {
         prefs(context).edit().putString("content_language_key", lang).apply()
@@ -152,7 +220,7 @@ object AppPreferences {
 
     // --- Descargas ---
     fun getDownloadThreads(context: Context): Int =
-        prefs(context).getInt("streams_download_threads_key", 3)
+        safeInt(context, "streams_download_threads_key", 3)
 
     fun setDownloadThreads(context: Context, threads: Int) {
         prefs(context).edit().putInt("streams_download_threads_key", threads).apply()
@@ -160,7 +228,7 @@ object AppPreferences {
 
     // --- Feed ---
     fun getFeedRefreshInterval(context: Context): FeedRefreshInterval {
-        val raw = prefs(context).getString("feed_refresh_interval_key", FeedRefreshInterval.MIN_30.name)
+        val raw = safeString(context, "feed_refresh_interval_key", FeedRefreshInterval.MIN_30.name)
         return FeedRefreshInterval.entries.firstOrNull { it.name == raw } ?: FeedRefreshInterval.MIN_30
     }
 
@@ -168,9 +236,9 @@ object AppPreferences {
         prefs(context).edit().putString("feed_refresh_interval_key", interval.name).apply()
     }
 
-    // --- Interruptores booleanos generales de NewPipe ---
+    // --- Interruptores booleanos generales ---
     fun getBoolean(context: Context, key: String, default: Boolean): Boolean =
-        prefs(context).getBoolean(key, default)
+        safeBoolean(context, key, default)
 
     fun setBoolean(context: Context, key: String, value: Boolean) {
         prefs(context).edit().putBoolean(key, value).apply()
