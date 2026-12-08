@@ -18,17 +18,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subscriptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,25 +52,27 @@ import org.schabi.newpipe.ui.data.VideoItem
 @Composable
 fun SubscriptionsScreen(
     onOpenVideo: (String) -> Unit,
-    onOpenChannel: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onLongPressVideo: (VideoItem) -> Unit,
+    onOpenChannel: (String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var subscriptions by remember { mutableStateOf<List<SubscriptionItem>>(emptyList()) }
-    var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
+    var feedVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+    var isRefreshing by remember { mutableStateOf(false) }
 
-    fun refresh() {
+    fun refresh(fromPull: Boolean = false) {
         scope.launch {
-            isLoading = true
+            if (fromPull) isRefreshing = true else isLoading = true
             NewPipeRepository.loadSubscriptionsFeed(context)
-                .onSuccess { (subs, feed) ->
+                .onSuccess { (subs, videos) ->
                     subscriptions = subs
-                    videos = feed
+                    feedVideos = videos
                 }
             isLoading = false
+            isRefreshing = false
         }
     }
 
@@ -81,21 +80,21 @@ fun SubscriptionsScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text("Suscripciones") },
-            actions = {
-                IconButton(onClick = { refresh() }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
-                }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "Ajustes")
-                }
-            }
+            title = { Text("Suscripciones") }
         )
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = { refresh(fromPull = true) },
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
             when {
-                isLoading -> {
-                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                isLoading && subscriptions.isEmpty() -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+                    }
                 }
                 subscriptions.isEmpty() -> {
                     Column(
@@ -118,7 +117,7 @@ fun SubscriptionsScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Abre cualquier video o canal y pulsa Suscribirse para ver aquí sus últimos videos.",
+                            text = "Abre cualquier canal o video y pulsa Suscribirse para seguirlo aquí.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -129,16 +128,16 @@ fun SubscriptionsScreen(
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
                         item {
                             LazyRow(
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 items(subscriptions) { sub ->
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         modifier = Modifier
-                                            .width(68.dp)
-                                            .clickable {
-                                                if (sub.url.isNotBlank()) onOpenChannel(sub.url)
+                                            .width(72.dp)
+                                            .clickable(enabled = sub.url.isNotBlank()) {
+                                                onOpenChannel(sub.url)
                                             }
                                     ) {
                                         Box(
@@ -173,15 +172,33 @@ fun SubscriptionsScreen(
                                     }
                                 }
                             }
-                            HorizontalDivider()
                         }
 
-                        items(videos) { video ->
-                            VideoCard(
-                                video = video,
-                                onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
-                                onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
-                            )
+                        if (feedVideos.isEmpty()) {
+                            item {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(32.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Toca un canal de arriba para ver sus últimos videos",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        } else {
+                            items(feedVideos) { video ->
+                                VideoCard(
+                                    video = video,
+                                    onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                                    onLongClick = { onLongPressVideo(video) },
+                                    onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
+                                )
+                            }
                         }
                     }
                 }
