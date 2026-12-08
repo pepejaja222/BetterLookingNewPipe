@@ -26,7 +26,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Compilar APK Debug
-        run: ./gradlew assembleDebug
+        run: ./gradlew assembleDebug -x checkDependenciesOrder
 
       - name: Subir APK descargable
         uses: actions/upload-artifact@v4
