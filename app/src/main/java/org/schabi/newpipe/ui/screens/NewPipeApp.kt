@@ -27,14 +27,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SmartDisplay
 import androidx.compose.material.icons.filled.Subscriptions
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -57,7 +61,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -77,7 +83,6 @@ import org.schabi.newpipe.NewMainActivity
 import org.schabi.newpipe.R
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.DownloadBottomSheet
-import org.schabi.newpipe.ui.components.EmbeddedPlayer
 import org.schabi.newpipe.ui.components.VideoOptionsBottomSheet
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.NewPipeRepository
@@ -98,6 +103,12 @@ sealed interface AppRoute {
     data class LocalPlayer(val title: String, val uri: String, val isAudio: Boolean) : AppRoute
 }
 
+private data class BottomNavTab(
+    val id: String,
+    val label: String,
+    val icon: ImageVector
+)
+
 @OptIn(UnstableApi::class)
 @Composable
 fun NewPipeApp(
@@ -117,12 +128,14 @@ fun NewPipeApp(
     var dynamicColor by remember { mutableStateOf(AppPreferences.isDynamicColorEnabled(context)) }
     var colorPalette by remember { mutableStateOf(AppPreferences.getColorPalette(context)) }
     var preferredQuality by remember { mutableStateOf(AppPreferences.getPreferredQuality(context)) }
+    var shortsEnabled by remember { mutableStateOf(AppPreferences.areShortsEnabled(context)) }
+    var shortsTabVisible by remember { mutableStateOf(AppPreferences.isShortsTabVisible(context)) }
 
-    // Estados persistentes de las pestañas para no recargar al cambiar entre ellas
+    // Estados persistentes de las pestañas
     val homeFeedState = remember { PersistentFeedState() }
+    val shortsFeedState = remember { PersistentShortsState() }
     val subsFeedState = remember { PersistentSubscriptionsState() }
 
-    // ExoPlayer optimizado para arranque rápido de reproducción
     val exoPlayer = remember(context) {
         val fastLoadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(12_000, 45_000, 600, 1_200)
@@ -142,7 +155,7 @@ fun NewPipeApp(
     var videoError by remember { mutableStateOf<String?>(null) }
     var isPlayerExpanded by remember { mutableStateOf(!initialVideoUrl.isNullOrBlank()) }
 
-    // Progreso fluido: 0f = minimizado, 1f = expandido
+    // Animatable leído SOLO en graphicsLayer para 0 recomposiciones durante el gesto
     val expandAnim = remember { Animatable(if (!initialVideoUrl.isNullOrBlank()) 1f else 0f) }
 
     var contextMenuVideo by remember { mutableStateOf<VideoItem?>(null) }
@@ -152,7 +165,7 @@ fun NewPipeApp(
         expandAnim.animateTo(
             targetValue = if (isPlayerExpanded) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.9f,
+                dampingRatio = 0.92f,
                 stiffness = Spring.StiffnessMedium
             )
         )
@@ -247,7 +260,7 @@ fun NewPipeApp(
         scope.launch {
             isVideoLoading = true
             videoError = null
-            NewPipeRepository.loadVideoDetails(url)
+            NewPipeRepository.loadVideoDetails(url, context)
                 .onSuccess { info ->
                     activeVideoDetails = info
                     selectedQuality = info.qualities.firstOrNull {
@@ -296,7 +309,24 @@ fun NewPipeApp(
         }
     }
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    val navTabs = remember(shortsEnabled, shortsTabVisible) {
+        buildList {
+            add(BottomNavTab("home", "Para ti", Icons.Default.Home))
+            if (shortsEnabled && shortsTabVisible) {
+                add(BottomNavTab("shorts", "Shorts", Icons.Default.SmartDisplay))
+            }
+            add(BottomNavTab("subs", "Suscripciones", Icons.Default.Subscriptions))
+            add(BottomNavTab("you", "Tú", Icons.Default.AccountCircle))
+        }
+    }
+
+    var selectedTabId by remember { mutableStateOf("home") }
+    LaunchedEffect(navTabs) {
+        if (navTabs.none { it.id == selectedTabId }) {
+            selectedTabId = "home"
+        }
+    }
+
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.MainTabs) }
     val currentRoute = backStack.last()
 
@@ -318,13 +348,6 @@ fun NewPipeApp(
         popBack()
     }
 
-    val tabs = listOf("Para ti", "Suscripciones", "Tú")
-    val tabIcons = listOf(
-        Icons.Default.Home,
-        Icons.Default.Subscriptions,
-        Icons.Default.AccountCircle
-    )
-
     NewPipeTheme(
         themeMode = themeMode,
         dynamicColor = dynamicColor,
@@ -333,17 +356,17 @@ fun NewPipeApp(
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                if (!isFullscreen && expandAnim.value < 0.5f) {
+                if (!isFullscreen && !isPlayerExpanded) {
                     Column {
                         if (activeVideoUrl != null) {
                             Surface(
                                 tonalElevation = 6.dp,
                                 shadowElevation = 8.dp,
-                                shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
+                                shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(70.dp)
+                                    .height(68.dp)
                                     .pointerInput(screenHeightPx) {
                                         detectVerticalDragGestures(
                                             onVerticalDrag = { change, dragAmount ->
@@ -356,15 +379,10 @@ fun NewPipeApp(
                                                 scope.launch {
                                                     if (expandAnim.value >= 0.14f) {
                                                         isPlayerExpanded = true
-                                                        expandAnim.animateTo(
-                                                            1f,
-                                                            spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
-                                                        )
                                                     } else {
-                                                        isPlayerExpanded = false
                                                         expandAnim.animateTo(
                                                             0f,
-                                                            spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
+                                                            spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
                                                         )
                                                     }
                                                 }
@@ -380,31 +398,33 @@ fun NewPipeApp(
                                         .padding(horizontal = 10.dp, vertical = 7.dp)
                                 ) {
                                     Box(
+                                        contentAlignment = Alignment.Center,
                                         modifier = Modifier
                                             .fillMaxHeight()
                                             .aspectRatio(16f / 9f)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(RoundedCornerShape(10.dp))
                                             .background(MaterialTheme.colorScheme.surface)
                                     ) {
-                                        if (expandAnim.value <= 0.05f) {
-                                            EmbeddedPlayer(
-                                                exoPlayer = exoPlayer,
-                                                qualities = activeVideoDetails?.qualities.orEmpty(),
-                                                selectedQuality = selectedQuality,
-                                                onSelectQuality = { selectedQuality = it },
-                                                isFullscreen = false,
-                                                isMiniMode = true,
-                                                onToggleFullscreen = {},
-                                                onMinimize = {},
-                                                modifier = Modifier.fillMaxSize()
-                                            )
-                                        } else {
-                                            AsyncImage(
-                                                model = activeVideoDetails?.thumbnailUrl.orEmpty(),
-                                                contentDescription = null,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize()
-                                            )
+                                        AsyncImage(
+                                            model = activeVideoDetails?.thumbnailUrl.orEmpty(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                        if (isPlaying) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(Color.Black.copy(alpha = 0.32f))
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Equalizer,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
                                         }
                                     }
 
@@ -418,7 +438,7 @@ fun NewPipeApp(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = activeVideoDetails?.channelName ?: "Desliza hacia arriba para abrir",
+                                            text = activeVideoDetails?.channelName ?: "Toca o desliza hacia arriba",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
@@ -447,12 +467,12 @@ fun NewPipeApp(
 
                         if (currentRoute is AppRoute.MainTabs) {
                             NavigationBar {
-                                tabs.forEachIndexed { index, label ->
+                                navTabs.forEach { tab ->
                                     NavigationBarItem(
-                                        selected = selectedTab == index,
-                                        onClick = { selectedTab = index },
-                                        icon = { Icon(tabIcons[index], contentDescription = label) },
-                                        label = { Text(label) }
+                                        selected = selectedTabId == tab.id,
+                                        onClick = { selectedTabId = tab.id },
+                                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                        label = { Text(tab.label) }
                                     )
                                 }
                             }
@@ -468,14 +488,28 @@ fun NewPipeApp(
             ) {
                 when (currentRoute) {
                     is AppRoute.MainTabs -> {
-                        when (selectedTab) {
-                            0 -> HomeScreen(
+                        when (selectedTabId) {
+                            "home" -> HomeScreen(
                                 feedState = homeFeedState,
                                 onOpenVideo = { openVideo(it) },
                                 onLongPressVideo = { contextMenuVideo = it },
                                 onOpenChannel = { navigate(AppRoute.Channel(it)) }
                             )
-                            1 -> SubscriptionsScreen(
+                            "shorts" -> ShortsScreen(
+                                shortsState = shortsFeedState,
+                                isActiveTab = !isPlayerExpanded && activeVideoUrl == null,
+                                onOpenChannel = { navigate(AppRoute.Channel(it)) },
+                                onOpenDownloadSheet = { details -> externalDownloadDetails = details },
+                                onPlayBackground = { info ->
+                                    exoPlayer.pause()
+                                    onPlayBackground(info)
+                                },
+                                onPlayPopup = { info ->
+                                    exoPlayer.pause()
+                                    onPlayPopup(info)
+                                }
+                            )
+                            "subs" -> SubscriptionsScreen(
                                 subsState = subsFeedState,
                                 onOpenVideo = { openVideo(it) },
                                 onLongPressVideo = { contextMenuVideo = it },
@@ -502,6 +536,8 @@ fun NewPipeApp(
                             dynamicColor = dynamicColor,
                             colorPalette = colorPalette,
                             preferredQuality = preferredQuality,
+                            shortsEnabled = shortsEnabled,
+                            shortsTabVisible = shortsTabVisible,
                             onChangeThemeMode = { mode ->
                                 themeMode = mode
                                 AppPreferences.setThemeMode(context, mode)
@@ -517,6 +553,22 @@ fun NewPipeApp(
                             onChangePreferredQuality = { quality ->
                                 preferredQuality = quality
                                 AppPreferences.setPreferredQuality(context, quality)
+                            },
+                            onChangeShortsEnabled = { enabled ->
+                                shortsEnabled = enabled
+                                AppPreferences.setShortsEnabled(context, enabled)
+                            },
+                            onChangeShortsTabVisible = { visible ->
+                                shortsTabVisible = visible
+                                AppPreferences.setShortsTabVisible(context, visible)
+                            },
+                            onAccountChanged = {
+                                NewPipeRepository.clearCache()
+                                homeFeedState.videos = emptyList()
+                                homeFeedState.pageIndex = 0
+                                shortsFeedState.shorts = emptyList()
+                                shortsFeedState.pageIndex = 0
+                                subsFeedState.hasLoadedOnce = false
                             },
                             onOpenDownloads = { navigate(AppRoute.Downloads) },
                             onBack = { popBack() }
@@ -543,76 +595,79 @@ fun NewPipeApp(
                     }
                 }
 
-                // Vista expandida del reproductor acelerada por GPU (graphicsLayer)
+                // Vista del reproductor siempre montada mientras hay video activo;
+                // la traslación y opacidad ocurren 100% en GPU sin recomponer el árbol
                 val targetUrl = activeVideoUrl
-                if (targetUrl != null && expandAnim.value > 0.05f) {
+                if (targetUrl != null) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                translationY = (1f - expandAnim.value) * screenHeightPx
-                                alpha = (expandAnim.value * 1.4f).coerceIn(0f, 1f)
+                                val progress = expandAnim.value
+                                translationY = (1f - progress) * screenHeightPx
+                                alpha = if (progress <= 0.01f) 0f else (progress * 1.4f).coerceIn(0f, 1f)
                             }
-                            .pointerInput(isFullscreen, screenHeightPx) {
-                                if (!isFullscreen) {
-                                    detectVerticalDragGestures(
-                                        onVerticalDrag = { change, dragAmount ->
-                                            if (dragAmount > 0f || expandAnim.value < 1f) {
-                                                change.consume()
-                                                val deltaProgress = -dragAmount / (screenHeightPx * 0.55f)
-                                                val next = (expandAnim.value + deltaProgress).coerceIn(0f, 1f)
-                                                scope.launch { expandAnim.snapTo(next) }
-                                            }
-                                        },
-                                        onDragEnd = {
-                                            scope.launch {
-                                                if (expandAnim.value <= 0.78f) {
-                                                    isPlayerExpanded = false
-                                                    expandAnim.animateTo(
-                                                        0f,
-                                                        spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
-                                                    )
-                                                } else {
-                                                    isPlayerExpanded = true
-                                                    expandAnim.animateTo(
-                                                        1f,
-                                                        spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
-                                                    )
+                            .then(
+                                if (isPlayerExpanded && !isFullscreen) {
+                                    Modifier.pointerInput(screenHeightPx) {
+                                        detectVerticalDragGestures(
+                                            onVerticalDrag = { change, dragAmount ->
+                                                if (dragAmount > 0f || expandAnim.value < 1f) {
+                                                    change.consume()
+                                                    val deltaProgress = -dragAmount / (screenHeightPx * 0.55f)
+                                                    val next = (expandAnim.value + deltaProgress).coerceIn(0f, 1f)
+                                                    scope.launch { expandAnim.snapTo(next) }
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                scope.launch {
+                                                    if (expandAnim.value <= 0.78f) {
+                                                        isPlayerExpanded = false
+                                                    } else {
+                                                        expandAnim.animateTo(
+                                                            1f,
+                                                            spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
+                                                        )
+                                                    }
                                                 }
                                             }
-                                        }
-                                    )
+                                        )
+                                    }
+                                } else {
+                                    Modifier
                                 }
-                            }
+                            )
                     ) {
-                        VideoDetailScreen(
-                            exoPlayer = exoPlayer,
-                            videoUrl = targetUrl,
-                            details = activeVideoDetails,
-                            selectedQuality = selectedQuality,
-                            isLoading = isVideoLoading,
-                            errorMessage = videoError,
-                            onRetry = { loadActiveVideo(targetUrl) },
-                            onSelectQuality = { selectedQuality = it },
-                            isFullscreen = isFullscreen,
-                            onToggleFullscreen = { onSetFullscreen(!isFullscreen) },
-                            onMinimize = {
-                                if (isFullscreen) onSetFullscreen(false)
-                                isPlayerExpanded = false
-                            },
-                            onOpenVideo = { openVideo(it) },
-                            onLongPressVideo = { contextMenuVideo = it },
-                            onOpenChannel = { navigate(AppRoute.Channel(it)) },
-                            onPlayBackground = { info ->
-                                exoPlayer.pause()
-                                onPlayBackground(info)
-                            },
-                            onPlayPopup = { info ->
-                                exoPlayer.pause()
-                                onPlayPopup(info)
-                            },
-                            onShare = onShare
-                        )
+                        if (isPlayerExpanded || expandAnim.value > 0.01f) {
+                            VideoDetailScreen(
+                                exoPlayer = exoPlayer,
+                                videoUrl = targetUrl,
+                                details = activeVideoDetails,
+                                selectedQuality = selectedQuality,
+                                isLoading = isVideoLoading,
+                                errorMessage = videoError,
+                                onRetry = { loadActiveVideo(targetUrl) },
+                                onSelectQuality = { selectedQuality = it },
+                                isFullscreen = isFullscreen,
+                                onToggleFullscreen = { onSetFullscreen(!isFullscreen) },
+                                onMinimize = {
+                                    if (isFullscreen) onSetFullscreen(false)
+                                    isPlayerExpanded = false
+                                },
+                                onOpenVideo = { openVideo(it) },
+                                onLongPressVideo = { contextMenuVideo = it },
+                                onOpenChannel = { navigate(AppRoute.Channel(it)) },
+                                onPlayBackground = { info ->
+                                    exoPlayer.pause()
+                                    onPlayBackground(info)
+                                },
+                                onPlayPopup = { info ->
+                                    exoPlayer.pause()
+                                    onPlayPopup(info)
+                                },
+                                onShare = onShare
+                            )
+                        }
                     }
                 }
             }
