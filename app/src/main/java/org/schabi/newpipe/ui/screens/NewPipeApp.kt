@@ -9,15 +9,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Build
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
+import androidx.annotation.OptIn
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
@@ -62,7 +57,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +68,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.NewMainActivity
@@ -99,6 +98,7 @@ sealed interface AppRoute {
     data class LocalPlayer(val title: String, val uri: String, val isAudio: Boolean) : AppRoute
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun NewPipeApp(
     initialVideoUrl: String? = null,
@@ -111,15 +111,25 @@ fun NewPipeApp(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val screenHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.coerceAtLeast(1f)
 
     var themeMode by remember { mutableStateOf(AppPreferences.getThemeMode(context)) }
     var dynamicColor by remember { mutableStateOf(AppPreferences.isDynamicColorEnabled(context)) }
     var preferredQuality by remember { mutableStateOf(AppPreferences.getPreferredQuality(context)) }
 
+    // Estados persistentes de las pestañas para no recargar al cambiar de vista
+    val homeFeedState = remember { PersistentFeedState() }
+    val subsFeedState = remember { PersistentSubscriptionsState() }
+
+    // ExoPlayer optimizado para arranque rápido de reproducción
     val exoPlayer = remember(context) {
-        ExoPlayer.Builder(context).build().apply {
-            playWhenReady = true
-        }
+        val fastLoadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 45_000, 750, 1_500)
+            .build()
+        ExoPlayer.Builder(context)
+            .setLoadControl(fastLoadControl)
+            .build()
+            .apply { playWhenReady = true }
     }
 
     var isPlaying by remember { mutableStateOf(false) }
@@ -131,8 +141,21 @@ fun NewPipeApp(
     var videoError by remember { mutableStateOf<String?>(null) }
     var isPlayerExpanded by remember { mutableStateOf(!initialVideoUrl.isNullOrBlank()) }
 
+    // Progreso fluido: 0f = minimizado, 1f = expandido
+    val expandAnim = remember { Animatable(if (!initialVideoUrl.isNullOrBlank()) 1f else 0f) }
+
     var contextMenuVideo by remember { mutableStateOf<VideoItem?>(null) }
     var externalDownloadDetails by remember { mutableStateOf<VideoDetails?>(null) }
+
+    LaunchedEffect(isPlayerExpanded) {
+        expandAnim.animateTo(
+            targetValue = if (isPlayerExpanded) 1f else 0f,
+            animationSpec = spring(
+                dampingRatio = 0.88f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        )
+    }
 
     fun updatePlaybackNotification() {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
@@ -261,6 +284,7 @@ fun NewPipeApp(
         activeVideoDetails = null
         selectedQuality = null
         isPlayerExpanded = false
+        scope.launch { expandAnim.snapTo(0f) }
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(PLAYBACK_NOTIFICATION_ID)
     }
@@ -300,16 +324,6 @@ fun NewPipeApp(
         Icons.Default.AccountCircle
     )
 
-    val expandedDragOffset = remember { Animatable(0f) }
-    val miniDragOffset = remember { Animatable(0f) }
-    val collapseThresholdPx = with(density) { 120.dp.toPx() }
-    val expandThresholdPx = with(density) { 65.dp.toPx() }
-
-    LaunchedEffect(isPlayerExpanded) {
-        expandedDragOffset.snapTo(0f)
-        miniDragOffset.snapTo(0f)
-    }
-
     NewPipeTheme(
         themeMode = themeMode,
         dynamicColor = dynamicColor
@@ -317,7 +331,7 @@ fun NewPipeApp(
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                if (!isFullscreen && !isPlayerExpanded) {
+                if (!isFullscreen && expandAnim.value < 0.5f) {
                     Column {
                         if (activeVideoUrl != null) {
                             Surface(
@@ -328,23 +342,27 @@ fun NewPipeApp(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(70.dp)
-                                    .offset { IntOffset(0, miniDragOffset.value.roundToInt()) }
-                                    .pointerInput(Unit) {
+                                    .pointerInput(screenHeightPx) {
                                         detectVerticalDragGestures(
                                             onVerticalDrag = { change, dragAmount ->
                                                 change.consume()
-                                                val next = (miniDragOffset.value + dragAmount).coerceAtMost(0f)
-                                                scope.launch { miniDragOffset.snapTo(next) }
+                                                val deltaProgress = -dragAmount / (screenHeightPx * 0.45f)
+                                                val next = (expandAnim.value + deltaProgress).coerceIn(0f, 1f)
+                                                scope.launch { expandAnim.snapTo(next) }
                                             },
                                             onDragEnd = {
                                                 scope.launch {
-                                                    if (miniDragOffset.value <= -expandThresholdPx) {
-                                                        miniDragOffset.snapTo(0f)
+                                                    if (expandAnim.value >= 0.14f) {
                                                         isPlayerExpanded = true
+                                                        expandAnim.animateTo(
+                                                            1f,
+                                                            spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                        )
                                                     } else {
-                                                        miniDragOffset.animateTo(
+                                                        isPlayerExpanded = false
+                                                        expandAnim.animateTo(
                                                             0f,
-                                                            spring(stiffness = Spring.StiffnessMediumLow)
+                                                            spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
                                                         )
                                                     }
                                                 }
@@ -440,11 +458,13 @@ fun NewPipeApp(
                     is AppRoute.MainTabs -> {
                         when (selectedTab) {
                             0 -> HomeScreen(
+                                feedState = homeFeedState,
                                 onOpenVideo = { openVideo(it) },
                                 onLongPressVideo = { contextMenuVideo = it },
                                 onOpenChannel = { navigate(AppRoute.Channel(it)) }
                             )
                             1 -> SubscriptionsScreen(
+                                subsState = subsFeedState,
                                 onOpenVideo = { openVideo(it) },
                                 onLongPressVideo = { contextMenuVideo = it },
                                 onOpenChannel = { navigate(AppRoute.Channel(it)) }
@@ -506,41 +526,41 @@ fun NewPipeApp(
                     }
                 }
 
-                AnimatedVisibility(
-                    visible = isPlayerExpanded && activeVideoUrl != null,
-                    enter = slideInVertically(
-                        animationSpec = tween(durationMillis = 240),
-                        initialOffsetY = { it / 2 }
-                    ) + fadeIn(animationSpec = tween(180)),
-                    exit = slideOutVertically(
-                        animationSpec = tween(durationMillis = 200),
-                        targetOffsetY = { it / 2 }
-                    ) + fadeOut(animationSpec = tween(160))
-                ) {
-                    val targetUrl = activeVideoUrl ?: return@AnimatedVisibility
+                // Vista expandida del reproductor impulsada por expandAnim (0f..1f)
+                val targetUrl = activeVideoUrl
+                if (targetUrl != null && expandAnim.value > 0.01f) {
+                    val offsetPx = ((1f - expandAnim.value) * screenHeightPx).roundToInt()
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .offset { IntOffset(0, expandedDragOffset.value.roundToInt()) }
-                            .pointerInput(isFullscreen) {
+                            .offset { IntOffset(0, offsetPx) }
+                            .graphicsLayer {
+                                alpha = (expandAnim.value * 1.4f).coerceIn(0f, 1f)
+                            }
+                            .pointerInput(isFullscreen, screenHeightPx) {
                                 if (!isFullscreen) {
                                     detectVerticalDragGestures(
                                         onVerticalDrag = { change, dragAmount ->
-                                            if (dragAmount > 0f || expandedDragOffset.value > 0f) {
+                                            if (dragAmount > 0f || expandAnim.value < 1f) {
                                                 change.consume()
-                                                val next = (expandedDragOffset.value + dragAmount).coerceAtLeast(0f)
-                                                scope.launch { expandedDragOffset.snapTo(next) }
+                                                val deltaProgress = -dragAmount / (screenHeightPx * 0.55f)
+                                                val next = (expandAnim.value + deltaProgress).coerceIn(0f, 1f)
+                                                scope.launch { expandAnim.snapTo(next) }
                                             }
                                         },
                                         onDragEnd = {
                                             scope.launch {
-                                                if (expandedDragOffset.value >= collapseThresholdPx) {
+                                                if (expandAnim.value <= 0.78f) {
                                                     isPlayerExpanded = false
-                                                    expandedDragOffset.snapTo(0f)
-                                                } else {
-                                                    expandedDragOffset.animateTo(
+                                                    expandAnim.animateTo(
                                                         0f,
-                                                        spring(stiffness = Spring.StiffnessMediumLow)
+                                                        spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                    )
+                                                } else {
+                                                    isPlayerExpanded = true
+                                                    expandAnim.animateTo(
+                                                        1f,
+                                                        spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
                                                     )
                                                 }
                                             }
