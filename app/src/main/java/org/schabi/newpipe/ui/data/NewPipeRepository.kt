@@ -101,7 +101,7 @@ data class PlaylistItem(
 
 object NewPipeRepository {
 
-    private val streamInfoCache = LruCache<String, StreamInfo>(40)
+    private val streamInfoCache = LruCache<String, StreamInfo>(50)
     @Volatile
     private var trendingNextPage: Page? = null
 
@@ -135,7 +135,7 @@ object NewPipeRepository {
 
     private suspend fun <T> withAutoRetry(
         attempts: Int = 3,
-        initialDelayMs: Long = 300L,
+        initialDelayMs: Long = 250L,
         block: suspend () -> T
     ): Result<T> {
         var lastError: Throwable? = null
@@ -146,7 +146,7 @@ object NewPipeRepository {
             lastError = attemptResult.exceptionOrNull()
             if (idx < attempts - 1) {
                 delay(waitMs)
-                waitMs = (waitMs * 1.6).toLong()
+                waitMs = (waitMs * 1.5).toLong()
             }
         }
         return Result.failure(lastError ?: IllegalStateException("No se pudo conectar con YouTube"))
@@ -158,6 +158,11 @@ object NewPipeRepository {
         val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
         streamInfoCache.put(watchUrl, info)
         return info
+    }
+
+    suspend fun prefetchVideoDetails(videoUrl: String) = withContext(Dispatchers.IO) {
+        if (videoUrl.isBlank()) return@withContext
+        runCatching { fetchStreamInfoCached(videoUrl) }
     }
 
     suspend fun loadTrending(resetPage: Boolean = true): Result<List<VideoItem>> =
@@ -196,7 +201,6 @@ object NewPipeRepository {
                 }
             }
 
-            // Motor de recomendación local personalizado (historial + suscripciones + listas + búsquedas)
             LocalRecommendationEngine.generatePersonalizedPage(
                 context = context,
                 pageIndex = pageIndex,
@@ -210,22 +214,26 @@ object NewPipeRepository {
         pageIndex: Int,
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
-        withAutoRetry(attempts = 3) {
+        withAutoRetry(attempts = 2) {
             val collected = mutableListOf<VideoItem>()
 
-            if (YouTubeAccountService.isAccountActive(context)) {
-                collected.addAll(YouTubeAccountService.fetchAccountShorts(context, pageIndex))
-            }
+            // 1. Vía ultra rápida: Innertube reel_watch_sequence + búsqueda nativa
+            collected.addAll(YouTubeAccountService.fetchShortsFast(context, pageIndex))
 
-            if (collected.size < 8) {
-                val queries = listOf("#shorts", "shorts", "youtube shorts viral", "shorts español")
+            // 2. Respaldo con NewPipeExtractor si hicieran falta más Shorts
+            if (collected.size < 6) {
+                val queries = listOf("#shorts", "shorts", "youtube shorts", "shorts español")
                 val query = queries[pageIndex % queries.size]
                 runCatching {
                     val extractor = ServiceList.YouTube.getSearchExtractor(query)
                     extractor.fetchPage()
                     val found = extractor.initialPage.items
                         .filterIsInstance<StreamInfoItem>()
-                        .filter { it.duration in 1..65 || it.url.contains("/shorts/") }
+                        .filter {
+                            it.url.contains("/shorts/") ||
+                                it.duration in 1..75 ||
+                                (it.duration <= 0 && (it.name.orEmpty().contains("#short", ignoreCase = true)))
+                        }
                         .map { item ->
                             val base = item.toVideoItem()
                             val cleanUrl = if (base.url.contains("watch?v=")) {
