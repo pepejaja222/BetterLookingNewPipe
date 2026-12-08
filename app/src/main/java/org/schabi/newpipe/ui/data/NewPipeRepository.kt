@@ -6,7 +6,9 @@ import android.text.Html
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.NewPipeDatabase
+import org.schabi.newpipe.database.stream.model.StreamEntity
 import org.schabi.newpipe.database.subscription.SubscriptionEntity
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.ChannelInfo
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
@@ -14,6 +16,8 @@ import org.schabi.newpipe.extractor.comments.CommentsInfo
 import org.schabi.newpipe.extractor.comments.CommentsInfoItem
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.local.history.HistoryRecordManager
+import org.schabi.newpipe.local.playlist.LocalPlaylistManager
 import java.util.Locale
 
 data class VideoItem(
@@ -57,11 +61,17 @@ data class VideoDetails(
 )
 
 data class CommentItem(
+    val id: String,
     val author: String,
     val avatarUrl: String,
     val text: String,
     val likesText: String,
     val dateText: String
+)
+
+data class CommentsPageResult(
+    val comments: List<CommentItem>,
+    val nextPage: Page?
 )
 
 data class ChannelDetails(
@@ -168,6 +178,12 @@ object NewPipeRepository {
         }
     }
 
+    suspend fun getStreamInfo(videoUrl: String): Result<StreamInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+        }
+    }
+
     suspend fun loadVideoDetails(videoUrl: String): Result<VideoDetails> = withContext(Dispatchers.IO) {
         runCatching {
             val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
@@ -178,10 +194,6 @@ object NewPipeRepository {
 
             val qualities = mutableListOf<VideoQualityOption>()
             val downloadOptions = mutableListOf<DownloadStreamOption>()
-
-            if (!info.hlsUrl.isNullOrBlank()) {
-                qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
-            }
 
             info.videoStreams
                 .filter { it.content.isNotBlank() }
@@ -211,6 +223,10 @@ object NewPipeRepository {
                             qualities.add(VideoQualityOption(label, stream.content, bestAudioUrl))
                         }
                     }
+            }
+
+            if (!info.hlsUrl.isNullOrBlank()) {
+                qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
             }
 
             info.audioStreams
@@ -250,20 +266,65 @@ object NewPipeRepository {
         }
     }
 
-    suspend fun loadComments(videoUrl: String): Result<List<CommentItem>> = withContext(Dispatchers.IO) {
+    suspend fun loadComments(videoUrl: String): Result<CommentsPageResult> = withContext(Dispatchers.IO) {
         runCatching {
             val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, videoUrl)
-            commentsInfo.relatedItems
+            val items = commentsInfo.relatedItems
                 .filterIsInstance<CommentsInfoItem>()
-                .map { item ->
-                    CommentItem(
-                        author = item.uploaderName ?: "Usuario",
-                        avatarUrl = item.uploaderAvatars.lastOrNull()?.url.orEmpty(),
-                        text = cleanHtml(item.commentText?.content),
-                        likesText = formatCount(item.likeCount.toLong()),
-                        dateText = item.textualUploadDate.orEmpty()
-                    )
-                }
+                .mapIndexed { idx, item -> item.toCommentItem("p0_$idx") }
+            CommentsPageResult(
+                comments = items,
+                nextPage = commentsInfo.nextPage
+            )
+        }
+    }
+
+    suspend fun loadMoreComments(videoUrl: String, page: Page): Result<CommentsPageResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val more = CommentsInfo.getMoreItems(ServiceList.YouTube, videoUrl, page)
+                val items = more.items
+                    .filterIsInstance<CommentsInfoItem>()
+                    .mapIndexed { idx, item -> item.toCommentItem("p_${page.hashCode()}_$idx") }
+                CommentsPageResult(
+                    comments = items,
+                    nextPage = more.nextPage
+                )
+            }
+        }
+
+    suspend fun markVideoAsWatched(context: Context, videoUrl: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+                HistoryRecordManager(context).onViewed(info).blockingGet()
+                Unit
+            }
+        }
+
+    suspend fun addVideoToPlaylist(
+        context: Context,
+        playlistId: Long,
+        videoUrl: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+            val manager = LocalPlaylistManager(NewPipeDatabase.getInstance(context))
+            manager.appendToPlaylist(playlistId, listOf(StreamEntity(info))).blockingGet()
+            Unit
+        }
+    }
+
+    suspend fun createPlaylistWithVideo(
+        context: Context,
+        playlistName: String,
+        videoUrl: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
+            val manager = LocalPlaylistManager(NewPipeDatabase.getInstance(context))
+            manager.createPlaylist(playlistName, listOf(StreamEntity(info))).blockingGet()
+            Unit
         }
     }
 
@@ -400,6 +461,19 @@ object NewPipeRepository {
             dao.getOrderedStreamsOf(playlistId).blockingFirst(mutableListOf())
                 .map { it.toStreamInfoItem().toVideoItem() }
         }
+    }
+
+    private fun CommentsInfoItem.toCommentItem(fallbackKey: String): CommentItem {
+        val textContent = cleanHtml(commentText?.content)
+        val authorName = uploaderName ?: "Usuario"
+        return CommentItem(
+            id = "${commentId.ifBlank { fallbackKey }}_${authorName.hashCode()}",
+            author = authorName,
+            avatarUrl = uploaderAvatars.lastOrNull()?.url.orEmpty(),
+            text = textContent,
+            likesText = formatCount(likeCount.toLong()),
+            dateText = textualUploadDate.orEmpty()
+        )
     }
 
     private fun StreamInfoItem.toVideoItem(): VideoItem {
