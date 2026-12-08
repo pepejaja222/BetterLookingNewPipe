@@ -88,54 +88,59 @@ fun HomeScreen(
     fun loadInitialOrRefresh(fromPull: Boolean = false, silent: Boolean = false) {
         if (feedState.isInitialLoading || feedState.isRefreshing) return
         scope.launch {
-            if (fromPull) {
-                feedState.isRefreshing = true
-            } else if (!silent) {
-                feedState.isInitialLoading = true
-                feedState.errorMessage = null
-            }
-
-            NewPipeRepository.loadPersonalizedFeedPage(
-                context = context,
-                pageIndex = 0,
-                existingUrls = emptySet()
-            ).onSuccess { newList ->
-                if (newList.isNotEmpty()) {
-                    feedState.videos = newList
-                    feedState.pageIndex = 1
-                    feedState.hasMore = true
-                    feedState.lastLoadedAtMs = System.currentTimeMillis()
+            try {
+                if (fromPull) {
+                    feedState.isRefreshing = true
+                } else if (!silent) {
+                    feedState.isInitialLoading = true
+                    feedState.errorMessage = null
                 }
-                feedState.errorMessage = null
-            }.onFailure { err ->
-                if (!silent && feedState.videos.isEmpty()) {
-                    feedState.errorMessage = err.localizedMessage ?: "No se pudo conectar con YouTube"
-                }
-            }
 
-            feedState.isInitialLoading = false
-            feedState.isRefreshing = false
+                NewPipeRepository.loadPersonalizedFeedPage(
+                    context = context,
+                    pageIndex = 0,
+                    existingUrls = emptySet()
+                ).onSuccess { newList ->
+                    if (newList.isNotEmpty()) {
+                        feedState.videos = newList
+                        feedState.pageIndex = 1
+                        feedState.hasMore = true
+                        feedState.lastLoadedAtMs = System.currentTimeMillis()
+                    }
+                    feedState.errorMessage = null
+                }.onFailure { err ->
+                    if (!silent && feedState.videos.isEmpty()) {
+                        feedState.errorMessage = err.localizedMessage ?: "No se pudo conectar con YouTube"
+                    }
+                }
+            } finally {
+                feedState.isInitialLoading = false
+                feedState.isRefreshing = false
+            }
         }
     }
 
     fun loadNextPage() {
         if (feedState.isSearching || feedState.isLoadingMore || feedState.isInitialLoading || !feedState.hasMore) return
         scope.launch {
-            feedState.isLoadingMore = true
-            val existing = feedState.videos.map { it.url }.toSet()
-            NewPipeRepository.loadPersonalizedFeedPage(
-                context = context,
-                pageIndex = feedState.pageIndex,
-                existingUrls = existing
-            ).onSuccess { more ->
-                if (more.isEmpty()) {
-                    feedState.hasMore = false
-                } else {
-                    feedState.videos = (feedState.videos + more).distinctBy { it.url }
-                    feedState.pageIndex += 1
+            try {
+                feedState.isLoadingMore = true
+                val existing = feedState.videos.map { it.url }.toSet()
+                NewPipeRepository.loadPersonalizedFeedPage(
+                    context = context,
+                    pageIndex = feedState.pageIndex,
+                    existingUrls = existing
+                ).onSuccess { more ->
+                    if (more.isEmpty()) {
+                        feedState.hasMore = false
+                    } else {
+                        feedState.videos = (feedState.videos + more).distinctBy { it.url }
+                        feedState.pageIndex += 1
+                    }
                 }
+            } finally {
+                feedState.isLoadingMore = false
             }
-            feedState.isLoadingMore = false
         }
     }
 
@@ -144,12 +149,15 @@ fun HomeScreen(
         if (trimmed.isEmpty()) return
         focusManager.clearFocus()
         scope.launch {
-            feedState.isInitialLoading = true
-            feedState.errorMessage = null
-            NewPipeRepository.searchVideos(trimmed)
-                .onSuccess { feedState.videos = it }
-                .onFailure { feedState.errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
-            feedState.isInitialLoading = false
+            try {
+                feedState.isInitialLoading = true
+                feedState.errorMessage = null
+                NewPipeRepository.searchVideos(trimmed, context)
+                    .onSuccess { feedState.videos = it }
+                    .onFailure { feedState.errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
+            } finally {
+                feedState.isInitialLoading = false
+            }
         }
     }
 
@@ -331,17 +339,22 @@ fun HomeScreen(
                     }
                 }
                 feedState.videos.isEmpty() -> {
-                    Box(
+                    Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(24.dp),
-                        contentAlignment = Alignment.Center
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = "No se encontraron resultados",
+                            text = "No se encontraron vídeos",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(onClick = { loadInitialOrRefresh() }) {
+                            Text("Recargar")
+                        }
                     }
                 }
                 else -> {
