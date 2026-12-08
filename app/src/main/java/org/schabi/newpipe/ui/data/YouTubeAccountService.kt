@@ -26,7 +26,131 @@ object YouTubeAccountService {
     private const val YT_UNSUBSCRIBE_ENDPOINT = "https://www.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false"
     private const val YT_COMMENT_ENDPOINT = "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false"
     private const val YT_EDIT_PLAYLIST_ENDPOINT = "https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false"
+    private const val YT_ACCOUNT_MENU_ENDPOINT = "https://www.youtube.com/youtubei/v1/account/account_menu?prettyPrint=false"
+    private const val YT_PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    private const val YT_CREATE_PLAYLIST_ENDPOINT = "https://www.youtube.com/youtubei/v1/playlist/create?prettyPrint=false"
 
+    data class AccountProfile(
+        val displayName: String,
+        val handle: String,
+        val avatarUrl: String
+    )
+
+    /** Obtiene y guarda el nombre, @handle y foto real de tu cuenta de Google */
+    suspend fun fetchAccountProfile(context: Context): AccountProfile? = withContext(Dispatchers.IO) {
+        if (!isAccountActive(context)) return@withContext null
+        val payload = JSONObject().put("context", buildClientContext(context))
+        val json = postYouTubeApi(context, YT_ACCOUNT_MENU_ENDPOINT, payload) ?: return@withContext null
+
+        val header = findJsonObjectByKey(json, "activeAccountHeaderRenderer") ?: return@withContext null
+        val name = readText(header.optJSONObject("accountName"))
+        val handle = readText(header.optJSONObject("channelHandle"))
+            .ifBlank { readText(header.optJSONObject("email")) }
+        val avatar = header.optJSONObject("accountPhoto")
+            ?.optJSONArray("thumbnails")
+            ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
+            .orEmpty()
+            .let(::normalizeImageUrl)
+
+        if (name.isNotBlank() || avatar.isNotBlank()) {
+            AppPreferences.saveYouTubeAccountProfile(context, name, handle, avatar)
+            return@withContext AccountProfile(name, handle, avatar)
+        }
+        null
+    }
+
+    /**
+     * Registra la reproducción en el historial oficial de tu cuenta de Google
+     * usando las URLs oficiales playbackTracking (videostatsPlaybackUrl / videostatsWatchtimeUrl).
+     */
+    suspend fun reportPlaybackToGoogleHistory(
+        context: Context,
+        videoUrl: String,
+        watchedSeconds: Long = 10L
+    ): Boolean = withContext(Dispatchers.IO) {
+        val account = AppPreferences.getYouTubeAccount(context) ?: return@withContext false
+        if (!isAccountActive(context)) return@withContext false
+        val videoId = extractVideoId(videoUrl) ?: return@withContext false
+
+        val payload = JSONObject()
+            .put("context", buildClientContext(context))
+            .put("videoId", videoId)
+
+        val playerJson = postYouTubeApi(context, YT_PLAYER_ENDPOINT, payload) ?: return@withContext false
+        val tracking = playerJson.optJSONObject("playbackTracking") ?: return@withContext false
+        val playbackBase = tracking.optJSONObject("videostatsPlaybackUrl")?.optString("baseUrl").orEmpty()
+        val watchtimeBase = tracking.optJSONObject("videostatsWatchtimeUrl")?.optString("baseUrl").orEmpty()
+        if (playbackBase.isBlank()) return@withContext false
+
+        val cpn = generateCpn()
+        val durationSec = playerJson.optJSONObject("videoDetails")?.optString("lengthSeconds")?.toLongOrNull() ?: 60L
+        val clampedWatch = watchedSeconds.coerceIn(2L, durationSec.coerceAtLeast(2L))
+
+        fun sendTrackingPing(rawUrl: String, extraParams: String): Boolean {
+            val sep = if (rawUrl.contains("?")) "&" else "?"
+            val finalUrl = "$rawUrl${sep}cpn=$cpn&ver=2&c=WEB&cver=2.20250115.01.00&ns=yt&el=detailpage&$extraParams"
+            val req = Request.Builder()
+                .url(finalUrl)
+                .get()
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("Origin", YT_ORIGIN)
+                .header("Referer", "$YT_ORIGIN/watch?v=$videoId")
+                .header("Cookie", account.cookies)
+                .build()
+            return runCatching {
+                sharedHttpClient.newCall(req).execute().use { it.isSuccessful || it.code == 204 }
+            }.getOrDefault(false)
+        }
+
+        val ok1 = sendTrackingPing(playbackBase, "docid=$videoId&final=1")
+        if (watchtimeBase.isNotBlank()) {
+            sendTrackingPing(
+                watchtimeBase,
+                "docid=$videoId&st=0&et=$clampedWatch&cmt=$clampedWatch&len=$durationSec&state=playing&final=1"
+            )
+        }
+        ok1
+    }
+
+    /** Crea una lista directamente en la cuenta de Google y opcionalmente añade un vídeo */
+    suspend fun createAccountPlaylist(
+        context: Context,
+        title: String,
+        initialVideoUrl: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!isAccountActive(context) || title.isBlank()) return@withContext false
+        val payload = JSONObject()
+            .put("context", buildClientContext(context))
+            .put("title", title.trim())
+            .put("privacyStatus", "PRIVATE")
+        initialVideoUrl?.let(::extractVideoId)?.let { vid ->
+            payload.put("videoIds", JSONArray().put(vid))
+        }
+        postYouTubeApi(context, YT_CREATE_PLAYLIST_ENDPOINT, payload) != null
+    }
+
+    private fun generateCpn(): String {
+        val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+        return (1..16).map { chars.random() }.joinToString("")
+    }
+
+    private fun findJsonObjectByKey(node: Any?, targetKey: String): JSONObject? {
+        when (node) {
+            is JSONObject -> {
+                if (node.has(targetKey)) return node.optJSONObject(targetKey)
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findJsonObjectByKey(node.opt(keys.next()), targetKey)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findJsonObjectByKey(node.opt(i), targetKey)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
