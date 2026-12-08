@@ -136,8 +136,8 @@ fun ShortsScreen(
                 )
             )
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(12_000)
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(10_000)
     }
 
     var hasRenderedFirstFrame by remember { mutableStateOf(false) }
@@ -148,12 +148,12 @@ fun ShortsScreen(
     var videoHeight by remember { mutableIntStateOf(0) }
 
     val shortsPlayer = remember(context) {
-        val fastControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(6_000, 25_000, 500, 1_000)
+        val instantStartControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4_000, 20_000, 250, 500)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         ExoPlayer.Builder(context)
-            .setLoadControl(fastControl)
+            .setLoadControl(instantStartControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(httpDataSourceFactory))
             .build()
             .apply {
@@ -184,7 +184,6 @@ fun ShortsScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                // Si falla una pista (p. ej. 403 en videoOnly), probar la siguiente automáticamente
                 if (streamAttemptIndex + 1 < candidateStreams.size) {
                     streamAttemptIndex += 1
                 } else {
@@ -232,6 +231,10 @@ fun ShortsScreen(
                     .onSuccess { items ->
                         shortsState.shorts = items
                         shortsState.pageIndex = 1
+                        // Precargar en paralelo los 2 siguientes Shorts para deslizamiento instantáneo
+                        items.drop(1).take(2).forEach { next ->
+                            launch { NewPipeRepository.prefetchVideoDetails(next.url) }
+                        }
                     }
                     .onFailure { err ->
                         shortsState.errorMessage = err.localizedMessage ?: "No se pudieron cargar los Shorts"
@@ -316,7 +319,13 @@ fun ShortsScreen(
                 val activeShort = shortsState.shorts.getOrNull(pagerState.currentPage)
 
                 LaunchedEffect(pagerState.currentPage) {
-                    if (pagerState.currentPage >= shortsState.shorts.size - 3) {
+                    // Precargar siempre los 2 Shorts siguientes en caché
+                    val next1 = shortsState.shorts.getOrNull(pagerState.currentPage + 1)
+                    val next2 = shortsState.shorts.getOrNull(pagerState.currentPage + 2)
+                    if (next1 != null) launch { NewPipeRepository.prefetchVideoDetails(next1.url) }
+                    if (next2 != null) launch { NewPipeRepository.prefetchVideoDetails(next2.url) }
+
+                    if (pagerState.currentPage >= shortsState.shorts.size - 4) {
                         loadMoreShorts()
                     }
                 }
@@ -342,7 +351,6 @@ fun ShortsScreen(
                             val chUrl = details.channelUrl.ifBlank { target.channelUrl }
                             isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
 
-                            // Priorizar flujos combinados MP4 (ultra fiables), luego HLS y después HD separado
                             val muxed = details.qualities.filter { it.audioUrl == null && !it.videoUrl.contains(".m3u8") }
                             val hls = details.qualities.filter { it.videoUrl.contains(".m3u8") }
                             val merged = details.qualities.filter { it.audioUrl != null }
@@ -407,7 +415,6 @@ fun ShortsScreen(
                                 }
                             }
                     ) {
-                        // Miniatura siempre visible como fondo mientras carga el primer fotograma
                         AsyncImage(
                             model = shortItem.thumbnailUrl,
                             contentDescription = shortItem.title,
@@ -415,7 +422,6 @@ fun ShortsScreen(
                             modifier = Modifier.fillMaxSize()
                         )
 
-                        // TextureView hardware-accelerated (evita pantalla negra de SurfaceView en Pager)
                         if (isCurrentPage) {
                             AndroidView(
                                 factory = { ctx ->
