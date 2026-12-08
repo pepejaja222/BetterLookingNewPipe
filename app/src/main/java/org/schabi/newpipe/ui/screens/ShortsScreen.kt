@@ -138,18 +138,11 @@ fun ShortsScreen(
 
     // Pool de 2 ExoPlayers: uno reproduce el actual y el otro pre-bufferea el siguiente
     val playerPool = remember(context) {
-        List(2) {
-            val fastControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(3_000, 15_000, 180, 400)
-                .setPrioritizeTimeOverSizeThresholds(true)
-                .build()
-            ExoPlayer.Builder(context)
-                .setLoadControl(fastControl)
-                .build()
-                .apply {
-                    repeatMode = Player.REPEAT_MODE_ONE
-                    playWhenReady = false
-                }
+        List(3) {
+            MediaCacheManager.createFastExoPlayer(context, isShort = true).apply {
+                repeatMode = Player.REPEAT_MODE_ONE
+                playWhenReady = false
+            }
         }
     }
 
