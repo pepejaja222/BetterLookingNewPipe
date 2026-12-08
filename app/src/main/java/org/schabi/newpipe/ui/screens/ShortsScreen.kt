@@ -615,12 +615,13 @@ fun ShortsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    OutlinedTextField(
-                                        value = commentDraft,
-                                        onValueChange = { commentDraft = it },
-                                        placeholder = { Text("Añade un comentario público...") },
+                                    SafeOutlinedTextField(
+                                        value = newPlaylistName,
+                                        onValueChange = { newPlaylistName = it },
+                                        label = "Nueva lista",
+                                        placeholder = "Nombre de la lista...",
                                         singleLine = true,
-                                        modifier = Modifier.weight(1f)
+                                        modifier = Modifier.fillMaxWidth()
                                     )
                                     IconButton(
                                         enabled = commentDraft.isNotBlank(),
