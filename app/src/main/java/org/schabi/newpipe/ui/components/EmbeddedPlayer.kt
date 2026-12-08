@@ -21,6 +21,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -39,6 +42,9 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
 import org.schabi.newpipe.ui.data.VideoQualityOption
+
+private const val PLAYER_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -48,17 +54,33 @@ fun EmbeddedPlayer(
     selectedQuality: VideoQualityOption?,
     onSelectQuality: (VideoQualityOption) -> Unit,
     isFullscreen: Boolean,
+    isMiniMode: Boolean = false,
     onToggleFullscreen: () -> Unit,
     onMinimize: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showQualityMenu by remember { mutableStateOf(false) }
 
+    DisposableEffect(exoPlayer, qualities, selectedQuality) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val currentIdx = qualities.indexOf(selectedQuality)
+                if (currentIdx >= 0 && currentIdx + 1 < qualities.size) {
+                    onSelectQuality(qualities[currentIdx + 1])
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+        }
+    }
+
     LaunchedEffect(selectedQuality) {
         val option = selectedQuality ?: return@LaunchedEffect
-        val currentUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
-        // Evita reiniciar el video si ya se está reproduciendo la misma URL al expandir desde el minireproductor
-        if (currentUri == option.videoUrl) return@LaunchedEffect
+        val currentTag = exoPlayer.currentMediaItem?.mediaId
+        val targetTag = "${option.videoUrl}|${option.audioUrl.orEmpty()}"
+        if (currentTag == targetTag) return@LaunchedEffect
 
         val resumePosition = if (exoPlayer.mediaItemCount > 0) {
             exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -66,14 +88,28 @@ fun EmbeddedPlayer(
             0L
         }
 
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(PLAYER_USER_AGENT)
+            .setAllowCrossProtocolRedirects(true)
+
         if (option.audioUrl != null) {
-            val dataSourceFactory = DefaultHttpDataSource.Factory()
-            val mediaSourceFactory = ProgressiveMediaSource.Factory(dataSourceFactory)
-            val videoSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(option.videoUrl))
-            val audioSource = mediaSourceFactory.createMediaSource(MediaItem.fromUri(option.audioUrl))
+            val mediaSourceFactory = ProgressiveMediaSource.Factory(httpFactory)
+            val videoItem = MediaItem.Builder()
+                .setMediaId(targetTag)
+                .setUri(option.videoUrl)
+                .build()
+            val audioItem = MediaItem.Builder()
+                .setUri(option.audioUrl)
+                .build()
+            val videoSource = mediaSourceFactory.createMediaSource(videoItem)
+            val audioSource = mediaSourceFactory.createMediaSource(audioItem)
             exoPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
         } else {
-            exoPlayer.setMediaItem(MediaItem.fromUri(option.videoUrl))
+            val mediaItem = MediaItem.Builder()
+                .setMediaId(targetTag)
+                .setUri(option.videoUrl)
+                .build()
+            exoPlayer.setMediaItem(mediaItem)
         }
         exoPlayer.prepare()
         if (resumePosition > 0L) {
@@ -89,7 +125,7 @@ fun EmbeddedPlayer(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     player = exoPlayer
-                    useController = true
+                    useController = !isMiniMode
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -100,85 +136,86 @@ fun EmbeddedPlayer(
                 if (view.player !== exoPlayer) {
                     view.player = exoPlayer
                 }
+                view.useController = !isMiniMode
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        // Botón minimizar al minireproductor (o salir de pantalla completa)
-        Surface(
-            color = Color.Black.copy(alpha = 0.5f),
-            shape = RoundedCornerShape(50),
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(8.dp)
-        ) {
-            IconButton(onClick = {
-                if (isFullscreen) onToggleFullscreen() else onMinimize()
-            }) {
-                Icon(
-                    imageVector = Icons.Default.KeyboardArrowDown,
-                    contentDescription = "Minimizar reproductor",
-                    tint = Color.White
-                )
-            }
-        }
-
-        // Controles superiores de calidad y pantalla completa
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp)
-        ) {
-            if (qualities.isNotEmpty()) {
-                Box {
-                    Surface(
-                        color = Color.Black.copy(alpha = 0.5f),
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.padding(end = 6.dp)
-                    ) {
-                        IconButton(onClick = { showQualityMenu = true }) {
-                            Icon(
-                                imageVector = Icons.Default.HighQuality,
-                                contentDescription = "Calidad",
-                                tint = Color.White
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = showQualityMenu,
-                        onDismissRequest = { showQualityMenu = false }
-                    ) {
-                        qualities.forEach { option ->
-                            DropdownMenuItem(
-                                text = {
-                                    val prefix = if (option == selectedQuality) "✓ " else ""
-                                    Text("$prefix${option.label}")
-                                },
-                                onClick = {
-                                    showQualityMenu = false
-                                    onSelectQuality(option)
-                                }
-                            )
-                        }
-                    }
+        if (!isMiniMode) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+            ) {
+                IconButton(onClick = {
+                    if (isFullscreen) onToggleFullscreen() else onMinimize()
+                }) {
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Minimizar reproductor",
+                        tint = Color.White
+                    )
                 }
             }
 
-            Surface(
-                color = Color.Black.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(50)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
             ) {
-                IconButton(onClick = onToggleFullscreen) {
-                    Icon(
-                        imageVector = if (isFullscreen) {
-                            Icons.Default.FullscreenExit
-                        } else {
-                            Icons.Default.Fullscreen
-                        },
-                        contentDescription = "Pantalla completa",
-                        tint = Color.White
-                    )
+                if (qualities.isNotEmpty()) {
+                    Box {
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier.padding(end = 6.dp)
+                        ) {
+                            IconButton(onClick = { showQualityMenu = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.HighQuality,
+                                    contentDescription = "Calidad",
+                                    tint = Color.White
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = showQualityMenu,
+                            onDismissRequest = { showQualityMenu = false }
+                        ) {
+                            qualities.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        val prefix = if (option == selectedQuality) "✓ " else ""
+                                        Text("$prefix${option.label}")
+                                    },
+                                    onClick = {
+                                        showQualityMenu = false
+                                        onSelectQuality(option)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    color = Color.Black.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(50)
+                ) {
+                    IconButton(onClick = onToggleFullscreen) {
+                        Icon(
+                            imageVector = if (isFullscreen) {
+                                Icons.Default.FullscreenExit
+                            } else {
+                                Icons.Default.Fullscreen
+                            },
+                            contentDescription = "Pantalla completa",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
         }
