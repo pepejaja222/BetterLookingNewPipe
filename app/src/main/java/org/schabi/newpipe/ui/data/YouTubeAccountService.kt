@@ -3,11 +3,15 @@ package org.schabi.newpipe.ui.data
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 object YouTubeAccountService {
 
@@ -21,9 +25,34 @@ object YouTubeAccountService {
     private const val YT_SUBSCRIBE_ENDPOINT = "https://www.youtube.com/youtubei/v1/subscription/subscribe?prettyPrint=false"
     private const val YT_UNSUBSCRIBE_ENDPOINT = "https://www.youtube.com/youtubei/v1/subscription/unsubscribe?prettyPrint=false"
     private const val YT_COMMENT_ENDPOINT = "https://www.youtube.com/youtubei/v1/comment/create_comment?prettyPrint=false"
+    private const val YT_EDIT_PLAYLIST_ENDPOINT = "https://www.youtube.com/youtubei/v1/browse/edit_playlist?prettyPrint=false"
 
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
+
+    // Cliente HTTP/2 compartido con pool de conexiones (mucho más rápido que HttpURLConnection)
+    val sharedHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(7, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    @Volatile
+    private var homeContinuationToken: String? = null
+
+    @Volatile
+    private var shortsContinuationToken: String? = null
+
+    fun resetContinuations() {
+        homeContinuationToken = null
+        shortsContinuationToken = null
+    }
 
     fun isAccountActive(context: Context): Boolean {
         val account = AppPreferences.getYouTubeAccount(context) ?: return false
@@ -78,116 +107,193 @@ object YouTubeAccountService {
         if (!hasCookies && !allowPublicFallback) return null
 
         return runCatching {
-            val url = URL(endpoint)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 6_000
-                readTimeout = 8_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("User-Agent", WEB_USER_AGENT)
-                setRequestProperty("Origin", YT_ORIGIN)
-                setRequestProperty("Referer", "$YT_ORIGIN/")
-                setRequestProperty("X-YouTube-Client-Name", "1")
-                setRequestProperty("X-YouTube-Client-Version", "2.20250115.01.00")
-                if (hasCookies && account != null) {
-                    setRequestProperty("Cookie", account.cookies)
-                    buildSapisidHash(account.cookies)?.let { auth ->
-                        setRequestProperty("Authorization", auth)
-                    }
+            val reqBuilder = Request.Builder()
+                .url(endpoint)
+                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("User-Agent", WEB_USER_AGENT)
+                .header("Origin", YT_ORIGIN)
+                .header("Referer", "$YT_ORIGIN/")
+                .header("X-YouTube-Client-Name", "1")
+                .header("X-YouTube-Client-Version", "2.20250115.01.00")
+
+            if (hasCookies && account != null) {
+                reqBuilder.header("Cookie", account.cookies)
+                buildSapisidHash(account.cookies)?.let { auth ->
+                    reqBuilder.header("Authorization", auth)
                 }
             }
 
-            conn.outputStream.use { os ->
-                os.write(body.toString().toByteArray(Charsets.UTF_8))
-            }
-
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                JSONObject(text)
-            } else {
-                null
+            sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val text = resp.body?.string().orEmpty()
+                if (text.isBlank()) null else JSONObject(text)
             }
         }.getOrNull()
     }
 
-    suspend fun fetchAccountHomeRecommendations(context: Context): List<VideoItem> =
-        withContext(Dispatchers.IO) {
-            if (!isAccountActive(context)) return@withContext emptyList()
-            val payload = JSONObject()
-                .put("context", buildClientContext(context))
-                .put("browseId", "FEwhat_to_watch")
-
-            val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
-            val results = mutableListOf<VideoItem>()
-            collectVideosRecursive(json, results, shortsOnly = false)
-            results
-                .filter { it.url.isNotBlank() && it.title.isNotBlank() && !it.url.contains("/shorts/") }
-                .distinctBy { it.url }
+    // --- 1. HOME PERSONALIZADO DE LA CUENTA (CON PAGINACIÓN INFINITA) ---
+    suspend fun fetchAccountHomeRecommendations(
+        context: Context,
+        pageIndex: Int = 0
+    ): List<VideoItem> = withContext(Dispatchers.IO) {
+        if (!isAccountActive(context)) return@withContext emptyList()
+        val payload = JSONObject().put("context", buildClientContext(context))
+        val token = if (pageIndex == 0) {
+            homeContinuationToken = null
+            null
+        } else {
+            homeContinuationToken
         }
 
+        if (!token.isNullOrBlank()) {
+            payload.put("continuation", token)
+        } else {
+            payload.put("browseId", "FEwhat_to_watch")
+        }
+
+        val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
+        homeContinuationToken = findContinuationToken(json)
+        val results = mutableListOf<VideoItem>()
+        collectVideosRecursive(json, results, shortsOnly = false)
+        results
+            .filter { it.url.isNotBlank() && it.title.isNotBlank() && !it.url.contains("/shorts/") }
+            .distinctBy { it.url }
+    }
+
+    // --- 2. SHORTS PERSONALIZADOS DE LA CUENTA (CON COOKIES + CONTINUATION) ---
     suspend fun fetchShortsFast(context: Context, pageIndex: Int = 0): List<VideoItem> =
         withContext(Dispatchers.IO) {
             val results = mutableListOf<VideoItem>()
             val clientCtx = buildClientContext(context)
+            val isLoggedIn = isAccountActive(context)
 
-            // 1. Secuencia nativa de Shorts (funciona tanto con cuenta como sin cuenta)
+            if (pageIndex == 0) shortsContinuationToken = null
+
+            // Secuencia personalizada real de Shorts (autenticada si hay cuenta)
             val seqPayload = JSONObject().put("context", clientCtx)
+            if (pageIndex > 0 && !shortsContinuationToken.isNullOrBlank()) {
+                seqPayload.put("sequenceParams", shortsContinuationToken)
+            }
             postYouTubeApi(
                 context = context,
                 endpoint = YT_REEL_SEQUENCE_ENDPOINT,
                 body = seqPayload,
                 allowPublicFallback = true
             )?.let { json ->
+                shortsContinuationToken = json.optString("continuationEndpoint")
+                    .ifBlank { findContinuationToken(json).orEmpty() }
+                    .takeIf { it.isNotBlank() }
                 collectVideosRecursive(json, results, shortsOnly = true)
             }
 
-            // 2. Búsqueda rápida de Shorts en Innertube si necesitamos más variedad
-            if (results.size < 12) {
-                val queries = listOf(
-                    "#shorts",
-                    "shorts viral",
-                    "youtube shorts",
-                    "shorts español",
-                    "shorts humor",
-                    "shorts curiosidades"
-                )
-                val query = queries[pageIndex % queries.size]
-                val searchPayload = JSONObject()
+            // Si hay cuenta y el primer endpoint devolvió pocos, extraer el shelf de Shorts del Home autenticado
+            if (isLoggedIn && results.size < 8 && pageIndex == 0) {
+                val homePayload = JSONObject()
                     .put("context", clientCtx)
-                    .put("query", query)
-
-                postYouTubeApi(
-                    context = context,
-                    endpoint = YT_SEARCH_ENDPOINT,
-                    body = searchPayload,
-                    allowPublicFallback = true
-                )?.let { json ->
+                    .put("browseId", "FEwhat_to_watch")
+                postYouTubeApi(context, YT_BROWSE_ENDPOINT, homePayload)?.let { json ->
                     collectVideosRecursive(json, results, shortsOnly = true)
                 }
             }
 
-            results
-                .filter { it.url.isNotBlank() }
-                .distinctBy { it.url }
+            results.filter { it.url.isNotBlank() }.distinctBy { it.url }
         }
 
     suspend fun fetchAccountShorts(context: Context, pageIndex: Int = 0): List<VideoItem> =
         fetchShortsFast(context, pageIndex)
 
+    // --- 3. HISTORIAL SINCRONIZADO DE GOOGLE ---
+    suspend fun fetchAccountHistory(context: Context): List<VideoItem> = withContext(Dispatchers.IO) {
+        if (!isAccountActive(context)) return@withContext emptyList()
+        val payload = JSONObject()
+            .put("context", buildClientContext(context))
+            .put("browseId", "FEhistory")
+        val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
+        val results = mutableListOf<VideoItem>()
+        collectVideosRecursive(json, results, shortsOnly = false)
+        results.filter { it.url.isNotBlank() }.distinctBy { it.url }
+    }
+
+    // --- 4. SUSCRIPCIONES SINCRONIZADAS ---
     suspend fun fetchAccountSubscriptions(context: Context): List<SubscriptionItem> =
         withContext(Dispatchers.IO) {
             if (!isAccountActive(context)) return@withContext emptyList()
             val payload = JSONObject()
                 .put("context", buildClientContext(context))
                 .put("browseId", "FEchannels")
-
             val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
             val subs = mutableListOf<SubscriptionItem>()
             collectChannelsRecursive(json, subs)
             subs.distinctBy { it.url }
         }
+
+    // --- 5. LISTAS DE REPRODUCCIÓN + LIKES + VER MÁS TARDE DE GOOGLE ---
+    suspend fun fetchAccountPlaylists(context: Context): List<PlaylistItem> =
+        withContext(Dispatchers.IO) {
+            if (!isAccountActive(context)) return@withContext emptyList()
+            val payload = JSONObject()
+                .put("context", buildClientContext(context))
+                .put("browseId", "FElibrary")
+            val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
+            val playlists = mutableListOf<PlaylistItem>()
+            // Incluir siempre accesos directos a Likes y Ver más tarde de la cuenta
+            playlists.add(
+                PlaylistItem(
+                    id = -1001L,
+                    name = "Vídeos que me gustan",
+                    thumbnailUrl = "",
+                    streamCount = 0L,
+                    isRemote = true,
+                    remoteBrowseId = "VLLL"
+                )
+            )
+            playlists.add(
+                PlaylistItem(
+                    id = -1002L,
+                    name = "Ver más tarde",
+                    thumbnailUrl = "",
+                    streamCount = 0L,
+                    isRemote = true,
+                    remoteBrowseId = "VLWL"
+                )
+            )
+            collectPlaylistsRecursive(json, playlists)
+            playlists.distinctBy { it.remoteBrowseId.ifBlank { it.name } }
+        }
+
+    suspend fun fetchAccountPlaylistVideos(
+        context: Context,
+        browseId: String
+    ): List<VideoItem> = withContext(Dispatchers.IO) {
+        if (!isAccountActive(context) || browseId.isBlank()) return@withContext emptyList()
+        val normalizedId = if (browseId.startsWith("VL") || browseId.startsWith("FE")) browseId else "VL$browseId"
+        val payload = JSONObject()
+            .put("context", buildClientContext(context))
+            .put("browseId", normalizedId)
+        val json = postYouTubeApi(context, YT_BROWSE_ENDPOINT, payload) ?: return@withContext emptyList()
+        val results = mutableListOf<VideoItem>()
+        collectVideosRecursive(json, results, shortsOnly = false)
+        results.filter { it.url.isNotBlank() }.distinctBy { it.url }
+    }
+
+    suspend fun addVideoToAccountPlaylist(
+        context: Context,
+        playlistBrowseId: String,
+        videoUrl: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val videoId = extractVideoId(videoUrl) ?: return@withContext false
+        val playlistId = playlistBrowseId.removePrefix("VL")
+        val actions = JSONArray().put(
+            JSONObject()
+                .put("addedVideoId", videoId)
+                .put("action", "ACTION_ADD_VIDEO")
+        )
+        val payload = JSONObject()
+            .put("context", buildClientContext(context))
+            .put("playlistId", playlistId)
+            .put("actions", actions)
+        postYouTubeApi(context, YT_EDIT_PLAYLIST_ENDPOINT, payload) != null
+    }
 
     suspend fun rateVideoWithAccount(
         context: Context,
@@ -203,7 +309,6 @@ object YouTubeAccountService {
         val payload = JSONObject()
             .put("context", buildClientContext(context))
             .put("target", JSONObject().put("videoId", videoId))
-
         postYouTubeApi(context, endpoint, payload) != null
     }
 
@@ -217,7 +322,6 @@ object YouTubeAccountService {
         val payload = JSONObject()
             .put("context", buildClientContext(context))
             .put("channelIds", JSONArray().put(channelId))
-
         postYouTubeApi(context, endpoint, payload) != null
     }
 
@@ -232,7 +336,6 @@ object YouTubeAccountService {
             .put("context", buildClientContext(context))
             .put("commentText", commentText.trim())
             .put("createCommentParams", videoId)
-
         postYouTubeApi(context, YT_COMMENT_ENDPOINT, payload) != null
     }
 
@@ -255,10 +358,28 @@ object YouTubeAccountService {
 
     private fun normalizeImageUrl(raw: String): String {
         val clean = raw.trim()
-        return when {
-            clean.startsWith("//") -> "https:$clean"
-            else -> clean
+        return if (clean.startsWith("//")) "https:$clean" else clean
+    }
+
+    private fun findContinuationToken(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                if (node.has("continuationCommand")) {
+                    val token = node.getJSONObject("continuationCommand").optString("token")
+                    if (token.isNotBlank()) return token
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findContinuationToken(node.opt(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findContinuationToken(node.opt(i))?.let { return it }
+                }
+            }
         }
+        return null
     }
 
     private fun collectVideosRecursive(
@@ -266,12 +387,15 @@ object YouTubeAccountService {
         out: MutableList<VideoItem>,
         shortsOnly: Boolean
     ) {
-        if (out.size >= 50) return
+        if (out.size >= 45) return
         when (node) {
             is JSONObject -> {
                 if (!shortsOnly) {
                     if (node.has("videoRenderer")) {
                         parseVideoRenderer(node.getJSONObject("videoRenderer"), allowShorts = false)?.let { out.add(it) }
+                    }
+                    if (node.has("playlistVideoRenderer")) {
+                        parseVideoRenderer(node.getJSONObject("playlistVideoRenderer"), allowShorts = false)?.let { out.add(it) }
                     }
                     if (node.has("lockupViewModel")) {
                         parseLockupViewModel(node.getJSONObject("lockupViewModel"))?.let { out.add(it) }
@@ -307,21 +431,65 @@ object YouTubeAccountService {
         }
     }
 
+    private fun collectPlaylistsRecursive(node: Any?, out: MutableList<PlaylistItem>) {
+        if (out.size >= 50) return
+        when (node) {
+            is JSONObject -> {
+                if (node.has("gridPlaylistRenderer") || node.has("playlistRenderer")) {
+                    val pr = node.optJSONObject("gridPlaylistRenderer") ?: node.optJSONObject("playlistRenderer")
+                    if (pr != null) {
+                        val pid = pr.optString("playlistId")
+                        val title = readText(pr.optJSONObject("title"))
+                        val count = pr.optString("videoCountShortText")
+                            .ifBlank { readText(pr.optJSONObject("videoCountText")) }
+                            .filter { it.isDigit() }.toLongOrNull() ?: 0L
+                        val thumb = pr.optJSONArray("thumbnails")
+                            ?.optJSONObject(0)
+                            ?.optJSONArray("thumbnails")
+                            ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
+                            .orEmpty()
+                        if (pid.isNotBlank() && title.isNotBlank()) {
+                            out.add(
+                                PlaylistItem(
+                                    id = -pid.hashCode().toLong().let { if (it == 0L) -9999L else kotlin.math.abs(it) * -1 },
+                                    name = title,
+                                    thumbnailUrl = normalizeImageUrl(thumb),
+                                    streamCount = count,
+                                    isRemote = true,
+                                    remoteBrowseId = "VL$pid"
+                                )
+                            )
+                        }
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    collectPlaylistsRecursive(node.opt(keys.next()), out)
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    collectPlaylistsRecursive(node.opt(i), out)
+                }
+            }
+        }
+    }
+
     private fun parseReelWatchEndpoint(ep: JSONObject): VideoItem? {
         val videoId = ep.optString("videoId").takeIf { it.isNotBlank() } ?: return null
         val thumb = ep.optJSONObject("thumbnail")
             ?.optJSONArray("thumbnails")
             ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
             .orEmpty()
-        val finalThumb = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
         return VideoItem(
             title = "YouTube Short",
             channel = "Creador",
             channelUrl = "",
             views = "",
             duration = "SHORT",
-            thumbnailUrl = finalThumb,
-            url = "https://www.youtube.com/shorts/$videoId"
+            thumbnailUrl = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            url = "https://www.youtube.com/shorts/$videoId",
+            channelAvatarUrl = ""
         )
     }
 
@@ -340,7 +508,7 @@ object YouTubeAccountService {
         if (allowShorts && !isShortUrl && !isShortDuration) return null
 
         val title = readText(vr.optJSONObject("title")).ifBlank { return null }
-        val ownerObj = vr.optJSONObject("ownerText") ?: vr.optJSONObject("longBylineText")
+        val ownerObj = vr.optJSONObject("ownerText") ?: vr.optJSONObject("longBylineText") ?: vr.optJSONObject("shortBylineText")
         val channelName = readText(ownerObj).ifBlank { "YouTube" }
         val browseId = ownerObj?.optJSONArray("runs")
             ?.optJSONObject(0)
@@ -353,17 +521,24 @@ object YouTubeAccountService {
             ?.optJSONArray("thumbnails")
             ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
             .orEmpty()
-        val finalThumb = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
-        val views = readText(vr.optJSONObject("viewCountText"))
+
+        // Extraer avatar real del canal
+        val avatar = vr.optJSONObject("channelThumbnailSupportedRenderers")
+            ?.optJSONObject("channelThumbnailWithLinkRenderer")
+            ?.optJSONObject("thumbnail")
+            ?.optJSONArray("thumbnails")
+            ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
+            .orEmpty()
 
         return VideoItem(
             title = title,
             channel = channelName,
             channelUrl = channelUrl,
-            views = views,
+            views = readText(vr.optJSONObject("viewCountText")),
             duration = if (allowShorts) "SHORT" else lengthText,
-            thumbnailUrl = finalThumb,
-            url = if (allowShorts) "https://www.youtube.com/shorts/$videoId" else "https://www.youtube.com/watch?v=$videoId"
+            thumbnailUrl = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            url = if (allowShorts) "https://www.youtube.com/shorts/$videoId" else "https://www.youtube.com/watch?v=$videoId",
+            channelAvatarUrl = normalizeImageUrl(avatar)
         )
     }
 
@@ -410,8 +585,8 @@ object YouTubeAccountService {
             }
         }
 
-        val browseId = metadata?.optJSONObject("image")
-            ?.optJSONObject("decoratedAvatarViewModel")
+        val avatarViewModel = metadata?.optJSONObject("image")?.optJSONObject("decoratedAvatarViewModel")
+        val browseId = avatarViewModel
             ?.optJSONObject("rendererContext")
             ?.optJSONObject("commandContext")
             ?.optJSONObject("onTap")
@@ -420,16 +595,22 @@ object YouTubeAccountService {
             ?.optString("browseId")
             .orEmpty()
 
+        val avatarSources = avatarViewModel
+            ?.optJSONObject("avatar")
+            ?.optJSONObject("avatarViewModel")
+            ?.optJSONObject("image")
+            ?.optJSONArray("sources")
+        val rawAvatar = if (avatarSources != null && avatarSources.length() > 0) {
+            avatarSources.getJSONObject(avatarSources.length() - 1).optString("url")
+        } else ""
+
         val sources = lockup.optJSONObject("contentImage")
             ?.optJSONObject("thumbnailViewModel")
             ?.optJSONObject("image")
             ?.optJSONArray("sources")
         val rawThumb = if (sources != null && sources.length() > 0) {
             sources.getJSONObject(sources.length() - 1).optString("url")
-        } else {
-            ""
-        }
-        val finalThumb = normalizeImageUrl(rawThumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+        } else ""
 
         return VideoItem(
             title = title,
@@ -437,8 +618,9 @@ object YouTubeAccountService {
             channelUrl = if (browseId.isNotBlank()) "https://www.youtube.com/channel/$browseId" else "",
             views = viewsText,
             duration = "",
-            thumbnailUrl = finalThumb,
-            url = "https://www.youtube.com/watch?v=$videoId"
+            thumbnailUrl = normalizeImageUrl(rawThumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            url = "https://www.youtube.com/watch?v=$videoId",
+            channelAvatarUrl = normalizeImageUrl(rawAvatar)
         )
     }
 
@@ -450,16 +632,15 @@ object YouTubeAccountService {
             ?.optJSONArray("thumbnails")
             ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
             .orEmpty()
-        val finalThumb = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
-        val views = readText(reel.optJSONObject("viewCountText"))
         return VideoItem(
             title = title,
             channel = channelName,
             channelUrl = "",
-            views = views,
+            views = readText(reel.optJSONObject("viewCountText")),
             duration = "SHORT",
-            thumbnailUrl = finalThumb,
-            url = "https://www.youtube.com/shorts/$videoId"
+            thumbnailUrl = normalizeImageUrl(thumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            url = "https://www.youtube.com/shorts/$videoId",
+            channelAvatarUrl = ""
         )
     }
 
@@ -486,10 +667,7 @@ object YouTubeAccountService {
             ?: lockup.optJSONObject("thumbnail")?.optJSONArray("sources")
         val rawThumb = if (sources != null && sources.length() > 0) {
             sources.getJSONObject(sources.length() - 1).optString("url")
-        } else {
-            ""
-        }
-        val finalThumb = normalizeImageUrl(rawThumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" }
+        } else ""
 
         return VideoItem(
             title = title,
@@ -497,8 +675,9 @@ object YouTubeAccountService {
             channelUrl = "",
             views = views,
             duration = "SHORT",
-            thumbnailUrl = finalThumb,
-            url = "https://www.youtube.com/shorts/$videoId"
+            thumbnailUrl = normalizeImageUrl(rawThumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
+            url = "https://www.youtube.com/shorts/$videoId",
+            channelAvatarUrl = ""
         )
     }
 
@@ -514,7 +693,6 @@ object YouTubeAccountService {
                         ?.optJSONArray("thumbnails")
                         ?.let { arr -> if (arr.length() > 0) arr.getJSONObject(arr.length() - 1).optString("url") else "" }
                         .orEmpty()
-                    val fullAvatar = normalizeImageUrl(avatar)
                     val subsText = readText(cr.optJSONObject("subscriberCountText"))
                     if (channelId.isNotBlank() && name.isNotBlank()) {
                         out.add(
@@ -522,7 +700,7 @@ object YouTubeAccountService {
                                 serviceId = 0,
                                 name = name,
                                 url = "https://www.youtube.com/channel/$channelId",
-                                avatarUrl = fullAvatar,
+                                avatarUrl = normalizeImageUrl(avatar),
                                 subscribersText = subsText
                             )
                         )
