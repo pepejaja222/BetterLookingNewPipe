@@ -32,6 +32,13 @@ data class VideoQualityOption(
     val audioUrl: String? = null
 )
 
+data class DownloadStreamOption(
+    val label: String,
+    val extension: String,
+    val url: String,
+    val isAudio: Boolean
+)
+
 data class VideoDetails(
     val title: String,
     val channelName: String,
@@ -44,6 +51,7 @@ data class VideoDetails(
     val thumbnailUrl: String,
     val url: String,
     val qualities: List<VideoQualityOption>,
+    val downloadOptions: List<DownloadStreamOption>,
     val relatedVideos: List<VideoItem>,
     val rawStreamInfo: StreamInfo
 )
@@ -110,6 +118,7 @@ object NewPipeRepository {
                 ?.content
 
             val qualities = mutableListOf<VideoQualityOption>()
+            val downloadOptions = mutableListOf<DownloadStreamOption>()
 
             if (!info.hlsUrl.isNullOrBlank()) {
                 qualities.add(VideoQualityOption("Auto (HLS)", info.hlsUrl, null))
@@ -121,6 +130,15 @@ object NewPipeRepository {
                 .sortedByDescending { parseResolution(it.resolution) }
                 .forEach { stream ->
                     qualities.add(VideoQualityOption(stream.resolution, stream.content, null))
+                    val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "mp4"
+                    downloadOptions.add(
+                        DownloadStreamOption(
+                            label = "Video ${stream.resolution} (${ext.uppercase(Locale.US)})",
+                            extension = ext,
+                            url = stream.content,
+                            isAudio = false
+                        )
+                    )
                 }
 
             if (bestAudioUrl != null) {
@@ -136,6 +154,22 @@ object NewPipeRepository {
                     }
             }
 
+            info.audioStreams
+                .filter { it.content.isNotBlank() }
+                .sortedByDescending { it.averageBitrate }
+                .forEach { stream ->
+                    val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "m4a"
+                    val kbps = if (stream.averageBitrate > 0) "${stream.averageBitrate} kbps" else "Alta calidad"
+                    downloadOptions.add(
+                        DownloadStreamOption(
+                            label = "Audio ${ext.uppercase(Locale.US)} ($kbps)",
+                            extension = ext,
+                            url = stream.content,
+                            isAudio = true
+                        )
+                    )
+                }
+
             VideoDetails(
                 title = info.name ?: "Sin título",
                 channelName = info.uploaderName ?: "Canal desconocido",
@@ -148,6 +182,7 @@ object NewPipeRepository {
                 thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
                 url = info.url ?: videoUrl,
                 qualities = qualities,
+                downloadOptions = downloadOptions,
                 relatedVideos = info.relatedItems
                     .filterIsInstance<StreamInfoItem>()
                     .map { it.toVideoItem() },
@@ -201,7 +236,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
-                dao.getAll().blockingFirst(mutableListOf()).map { entity ->
+                dao.getAll().blockingFirst(emptyList()).map { entity ->
                     SubscriptionItem(
                         serviceId = entity.serviceId,
                         name = entity.name ?: "Canal",
@@ -220,7 +255,6 @@ object NewPipeRepository {
             val subs = getSubscriptions(context).getOrDefault(emptyList())
             val feedVideos = mutableListOf<VideoItem>()
 
-            // Carga los videos recientes de los primeros 8 canales suscritos sin saturar la red
             subs.take(8).forEach { sub ->
                 if (sub.url.isNotBlank()) {
                     runCatching {
@@ -289,7 +323,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).playlistDAO()
-                dao.getAll().blockingFirst(mutableListOf()).map { entity ->
+                dao.getAll().blockingFirst(emptyList()).map { entity ->
                     PlaylistItem(
                         id = entity.uid,
                         name = entity.name ?: "Lista sin nombre"
