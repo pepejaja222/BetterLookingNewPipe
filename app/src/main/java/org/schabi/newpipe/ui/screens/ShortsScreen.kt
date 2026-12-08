@@ -87,7 +87,6 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import coil.compose.AsyncImage
@@ -154,7 +153,6 @@ fun ShortsScreen(
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(instantStartControl)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpDataSourceFactory))
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
@@ -231,7 +229,6 @@ fun ShortsScreen(
                     .onSuccess { items ->
                         shortsState.shorts = items
                         shortsState.pageIndex = 1
-                        // Precargar en paralelo los 2 siguientes Shorts para deslizamiento instantáneo
                         items.drop(1).take(2).forEach { next ->
                             launch { NewPipeRepository.prefetchVideoDetails(next.url) }
                         }
@@ -319,7 +316,6 @@ fun ShortsScreen(
                 val activeShort = shortsState.shorts.getOrNull(pagerState.currentPage)
 
                 LaunchedEffect(pagerState.currentPage) {
-                    // Precargar siempre los 2 Shorts siguientes en caché
                     val next1 = shortsState.shorts.getOrNull(pagerState.currentPage + 1)
                     val next2 = shortsState.shorts.getOrNull(pagerState.currentPage + 2)
                     if (next1 != null) launch { NewPipeRepository.prefetchVideoDetails(next1.url) }
@@ -351,13 +347,18 @@ fun ShortsScreen(
                             val chUrl = details.channelUrl.ifBlank { target.channelUrl }
                             isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
 
-                            val muxed = details.qualities.filter { it.audioUrl == null && !it.videoUrl.contains(".m3u8") }
-                            val hls = details.qualities.filter { it.videoUrl.contains(".m3u8") }
-                            val merged = details.qualities.filter { it.audioUrl != null }
+                            // Excluir .m3u8 (requiere media3-exoplayer-hls) y usar solo flujos MP4/WebM soportados
+                            val muxed = details.qualities.filter {
+                                it.audioUrl == null && !it.videoUrl.contains(".m3u8", ignoreCase = true)
+                            }
+                            val merged = details.qualities.filter {
+                                !it.audioUrl.isNullOrBlank() && !it.videoUrl.contains(".m3u8", ignoreCase = true)
+                            }
 
-                            val ordered = (muxed + hls + merged).distinctBy { it.videoUrl }
+                            val ordered = (muxed + merged).distinctBy { it.videoUrl }
                             candidateStreams = ordered
                             streamAttemptIndex = 0
+                            if (ordered.isEmpty()) isBuffering = false
                             NewPipeRepository.markVideoAsWatched(context, watchUrl)
                         }
                         .onFailure {
@@ -375,19 +376,27 @@ fun ShortsScreen(
                     shortsPlayer.stop()
                     shortsPlayer.clearMediaItems()
 
-                    val audioUrl = chosen.audioUrl
-                    if (!audioUrl.isNullOrBlank()) {
-                        val videoSource = ProgressiveMediaSource.Factory(httpDataSourceFactory)
-                            .createMediaSource(MediaItem.fromUri(chosen.videoUrl))
-                        val audioSource = ProgressiveMediaSource.Factory(httpDataSourceFactory)
-                            .createMediaSource(MediaItem.fromUri(audioUrl))
-                        shortsPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
-                    } else {
-                        shortsPlayer.setMediaItem(MediaItem.fromUri(chosen.videoUrl))
+                    runCatching {
+                        val progressiveFactory = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+                        val videoSource = progressiveFactory.createMediaSource(MediaItem.fromUri(chosen.videoUrl))
+                        val audioUrl = chosen.audioUrl
+
+                        if (!audioUrl.isNullOrBlank()) {
+                            val audioSource = progressiveFactory.createMediaSource(MediaItem.fromUri(audioUrl))
+                            shortsPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
+                        } else {
+                            shortsPlayer.setMediaSource(videoSource)
+                        }
+                        shortsPlayer.prepare()
+                        shortsPlayer.playWhenReady = !isPausedByUser
+                        if (!isPausedByUser) shortsPlayer.play()
+                    }.onFailure {
+                        if (streamAttemptIndex + 1 < candidateStreams.size) {
+                            streamAttemptIndex += 1
+                        } else {
+                            isBuffering = false
+                        }
                     }
-                    shortsPlayer.prepare()
-                    shortsPlayer.playWhenReady = !isPausedByUser
-                    if (!isPausedByUser) shortsPlayer.play()
                 }
 
                 VerticalPager(
