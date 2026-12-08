@@ -53,14 +53,6 @@ object AppPreferences {
             else -> default
         }
     }
-    private fun safeBoolean(context: Context, key: String, default: Boolean): Boolean {
-        val raw = runCatching { prefs(context).all[key] }.getOrNull() ?: return default
-        return when (raw) {
-            is Boolean -> raw
-            is String -> raw.toBooleanStrictOrNull() ?: default
-            else -> default
-        }
-    }
 
     // --- Pega esto justo aquí debajo ---
     private const val KEY_PERSONALIZED_FEED = "enable_personalized_feed_key"
@@ -70,9 +62,7 @@ object AppPreferences {
 
     fun setPersonalizedFeedEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONALIZED_FEED, enabled).apply()
-    }
-        }
-    }
+    } 
 
     // --- Tema y colores ---
     fun getThemeMode(context: Context): ThemeMode {
