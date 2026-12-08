@@ -76,38 +76,44 @@ fun SubscriptionsScreen(
     fun refresh(fromPull: Boolean = false) {
         if (subsState.isLoading || subsState.isRefreshing) return
         scope.launch {
-            if (fromPull) subsState.isRefreshing = true else subsState.isLoading = true
-            NewPipeRepository.loadSubscriptionsFeedPage(
-                context = context,
-                pageIndex = 0,
-                existingUrls = emptySet()
-            ).onSuccess { (subs, videos) ->
-                subsState.subscriptions = subs
-                subsState.feedVideos = videos
-                subsState.pageIndex = 1
-                subsState.hasLoadedOnce = true
+            try {
+                if (fromPull) subsState.isRefreshing = true else subsState.isLoading = true
+                NewPipeRepository.loadSubscriptionsFeedPage(
+                    context = context,
+                    pageIndex = 0,
+                    existingUrls = emptySet()
+                ).onSuccess { (subs, videos) ->
+                    subsState.subscriptions = subs
+                    subsState.feedVideos = videos
+                    subsState.pageIndex = 1
+                    subsState.hasLoadedOnce = true
+                }
+            } finally {
+                subsState.isLoading = false
+                subsState.isRefreshing = false
             }
-            subsState.isLoading = false
-            subsState.isRefreshing = false
         }
     }
 
     fun loadMore() {
         if (subsState.isLoadingMore || subsState.isLoading || subsState.subscriptions.isEmpty()) return
         scope.launch {
-            subsState.isLoadingMore = true
-            val existing = subsState.feedVideos.map { it.url }.toSet()
-            NewPipeRepository.loadSubscriptionsFeedPage(
-                context = context,
-                pageIndex = subsState.pageIndex,
-                existingUrls = existing
-            ).onSuccess { (_, moreVideos) ->
-                if (moreVideos.isNotEmpty()) {
-                    subsState.feedVideos = (subsState.feedVideos + moreVideos).distinctBy { it.url }
-                    subsState.pageIndex += 1
+            try {
+                subsState.isLoadingMore = true
+                val existing = subsState.feedVideos.map { it.url }.toSet()
+                NewPipeRepository.loadSubscriptionsFeedPage(
+                    context = context,
+                    pageIndex = subsState.pageIndex,
+                    existingUrls = existing
+                ).onSuccess { (_, moreVideos) ->
+                    if (moreVideos.isNotEmpty()) {
+                        subsState.feedVideos = (subsState.feedVideos + moreVideos).distinctBy { it.url }
+                        subsState.pageIndex += 1
+                    }
                 }
+            } finally {
+                subsState.isLoadingMore = false
             }
-            subsState.isLoadingMore = false
         }
     }
 
