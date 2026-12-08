@@ -681,15 +681,17 @@ object NewPipeRepository {
         }
     }
 
-    private fun formatDuration(seconds: Long): String {
-        if (seconds <= 0) return "EN VIVO"
+    private fun formatDuration(seconds: Long, streamType: org.schabi.newpipe.extractor.stream.StreamType? = null): String {
+        if (streamType == org.schabi.newpipe.extractor.stream.StreamType.LIVE_STREAM ||
+            streamType == org.schabi.newpipe.extractor.stream.StreamType.AUDIO_LIVE_STREAM
+        ) return "EN VIVO"
+        if (seconds <= 0) return ""
         val h = seconds / 3600
         val m = (seconds % 3600) / 60
         val s = seconds % 60
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
-
     private fun formatViews(views: Long): String = when {
         views < 0 -> ""
         views >= 1_000_000 -> String.format(Locale.US, "%.1fM vistas", views / 1_000_000.0)
