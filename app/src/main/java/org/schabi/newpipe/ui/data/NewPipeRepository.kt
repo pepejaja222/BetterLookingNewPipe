@@ -398,9 +398,12 @@ object NewPipeRepository {
             }
         }
 
-    suspend fun markVideoAsWatched(context: Context, videoUrl: String): Result<Unit> =
+    suspend fun markVideoAsWatched(context: Context, videoUrl: String, watchedSeconds: Long = 10L): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
+                if (YouTubeAccountService.isAccountActive(context)) {
+                    YouTubeAccountService.reportPlaybackToGoogleHistory(context, videoUrl, watchedSeconds)
+                }
                 if (AppPreferences.getBoolean(context, "enable_watch_history_key", true)) {
                     val info = fetchStreamInfoCached(videoUrl)
                     HistoryRecordManager(context).onViewed(info).blockingGet()
