@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -28,7 +29,9 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,9 +51,21 @@ import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.SubscriptionItem
 import org.schabi.newpipe.ui.data.VideoItem
 
+class PersistentSubscriptionsState {
+    var subscriptions by mutableStateOf<List<SubscriptionItem>>(emptyList())
+    var feedVideos by mutableStateOf<List<VideoItem>>(emptyList())
+    var pageIndex by mutableIntStateOf(0)
+    var isLoading by mutableStateOf(false)
+    var isRefreshing by mutableStateOf(false)
+    var isLoadingMore by mutableStateOf(false)
+    var hasLoadedOnce by mutableStateOf(false)
+    val listState = LazyListState()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SubscriptionsScreen(
+    subsState: PersistentSubscriptionsState,
     onOpenVideo: (String) -> Unit,
     onLongPressVideo: (VideoItem) -> Unit,
     onOpenChannel: (String) -> Unit
@@ -58,25 +73,63 @@ fun SubscriptionsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var subscriptions by remember { mutableStateOf<List<SubscriptionItem>>(emptyList()) }
-    var feedVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var isRefreshing by remember { mutableStateOf(false) }
-
     fun refresh(fromPull: Boolean = false) {
+        if (subsState.isLoading || subsState.isRefreshing) return
         scope.launch {
-            if (fromPull) isRefreshing = true else isLoading = true
-            NewPipeRepository.loadSubscriptionsFeed(context)
-                .onSuccess { (subs, videos) ->
-                    subscriptions = subs
-                    feedVideos = videos
-                }
-            isLoading = false
-            isRefreshing = false
+            if (fromPull) subsState.isRefreshing = true else subsState.isLoading = true
+            NewPipeRepository.loadSubscriptionsFeedPage(
+                context = context,
+                pageIndex = 0,
+                existingUrls = emptySet()
+            ).onSuccess { (subs, videos) ->
+                subsState.subscriptions = subs
+                subsState.feedVideos = videos
+                subsState.pageIndex = 1
+                subsState.hasLoadedOnce = true
+            }
+            subsState.isLoading = false
+            subsState.isRefreshing = false
         }
     }
 
-    LaunchedEffect(Unit) { refresh() }
+    fun loadMore() {
+        if (subsState.isLoadingMore || subsState.isLoading || subsState.subscriptions.isEmpty()) return
+        scope.launch {
+            subsState.isLoadingMore = true
+            val existing = subsState.feedVideos.map { it.url }.toSet()
+            NewPipeRepository.loadSubscriptionsFeedPage(
+                context = context,
+                pageIndex = subsState.pageIndex,
+                existingUrls = existing
+            ).onSuccess { (_, moreVideos) ->
+                if (moreVideos.isNotEmpty()) {
+                    subsState.feedVideos = (subsState.feedVideos + moreVideos).distinctBy { it.url }
+                    subsState.pageIndex += 1
+                }
+            }
+            subsState.isLoadingMore = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!subsState.hasLoadedOnce) {
+            refresh()
+        }
+    }
+
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val total = subsState.listState.layoutInfo.totalItemsCount
+            val lastVisible = subsState.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastVisible >= total - 4
+        }
+    }
+
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) {
+            loadMore()
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -84,19 +137,19 @@ fun SubscriptionsScreen(
         )
 
         PullToRefreshBox(
-            isRefreshing = isRefreshing,
+            isRefreshing = subsState.isRefreshing,
             onRefresh = { refresh(fromPull = true) },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
             when {
-                isLoading && subscriptions.isEmpty() -> {
+                subsState.isLoading && !subsState.hasLoadedOnce -> {
                     Box(modifier = Modifier.fillMaxSize()) {
                         CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                     }
                 }
-                subscriptions.isEmpty() -> {
+                subsState.subscriptions.isEmpty() -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -125,13 +178,16 @@ fun SubscriptionsScreen(
                     }
                 }
                 else -> {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = subsState.listState,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
                         item {
                             LazyRow(
                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
-                                items(subscriptions) { sub ->
+                                items(subsState.subscriptions) { sub ->
                                     Column(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         modifier = Modifier
@@ -174,7 +230,7 @@ fun SubscriptionsScreen(
                             }
                         }
 
-                        if (feedVideos.isEmpty()) {
+                        if (subsState.feedVideos.isEmpty()) {
                             item {
                                 Box(
                                     modifier = Modifier
@@ -191,13 +247,26 @@ fun SubscriptionsScreen(
                                 }
                             }
                         } else {
-                            items(feedVideos) { video ->
+                            items(subsState.feedVideos, key = { it.url }) { video ->
                                 VideoCard(
                                     video = video,
                                     onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
                                     onLongClick = { onLongPressVideo(video) },
                                     onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
                                 )
+                            }
+
+                            if (subsState.isLoadingMore) {
+                                item {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                    }
+                                }
                             }
                         }
                     }
