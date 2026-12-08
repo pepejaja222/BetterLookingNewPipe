@@ -9,8 +9,7 @@ enum class ThemeMode(val key: String, val label: String) {
     DARK("dark", "Oscuro");
 
     companion object {
-        fun fromKey(key: String?): ThemeMode =
-            entries.firstOrNull { it.key == key } ?: SYSTEM
+        fun fromKey(key: String?): ThemeMode = entries.firstOrNull { it.key == key } ?: SYSTEM
     }
 }
 
@@ -22,8 +21,7 @@ enum class FeedRefreshInterval(val key: String, val label: String, val intervalM
     MANUAL("manual", "Solo manual", 0L);
 
     companion object {
-        fun fromKey(key: String?): FeedRefreshInterval =
-            entries.firstOrNull { it.key == key } ?: REALTIME
+        fun fromKey(key: String?): FeedRefreshInterval = entries.firstOrNull { it.key == key } ?: REALTIME
     }
 }
 
