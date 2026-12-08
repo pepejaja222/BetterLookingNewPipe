@@ -267,3 +267,124 @@ private fun YouTubeStylePlaylistRow(
         }
     }
 }
+
+@Composable
+fun FeedColumnsSettingItem() {
+    val context = LocalContext.current
+    var columns by remember { mutableStateOf(AppPreferences.getFeedGridColumns(context)) }
+    val options = listOf(1 to "Grande (1)", 2 to "Mediano (2)", 3 to "Compacto (3)")
+
+    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Text("Tamaño de vídeos en el feed", fontWeight = FontWeight.Medium)
+        SettingsSupportingText("Elige cuántos vídeos aparecen por fila en Inicio y búsquedas")
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { (count, label) ->
+                androidx.compose.material3.FilterChip(
+                    selected = columns == count,
+                    onClick = {
+                        columns = count
+                        AppPreferences.setFeedGridColumns(context, count)
+                    },
+                    label = { Text(label) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun PlayerGesturesSettingItem() {
+    val context = LocalContext.current
+    var enabled by remember { mutableStateOf(AppPreferences.isPlayerGesturesEnabled(context)) }
+
+    ListItem(
+        headlineContent = { Text("Gestos de brillo y volumen", fontWeight = FontWeight.Medium) },
+        supportingContent = {
+            SettingsSupportingText("Desliza verticalmente a izquierda (brillo) y derecha (volumen) al ver un vídeo")
+        },
+        trailingContent = {
+            Switch(
+                checked = enabled,
+                onCheckedChange = {
+                    enabled = it
+                    AppPreferences.setPlayerGesturesEnabled(context, it)
+                }
+            )
+        },
+        modifier = Modifier.clickable {
+            val next = !enabled
+            enabled = next
+            AppPreferences.setPlayerGesturesEnabled(context, next)
+        }
+    )
+}
+
+/** Cabecera para la pestaña "Tú" y Ajustes con la foto y nombre reales de Google */
+@Composable
+fun GoogleAccountProfileHeader(
+    onLoginClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val isLoggedIn = AppPreferences.isYouTubeAccountLoggedIn(context)
+    var name by remember { mutableStateOf(AppPreferences.getYouTubeAccountDisplayName(context)) }
+    var handle by remember { mutableStateOf(AppPreferences.getYouTubeAccountHandle(context)) }
+    var avatarUrl by remember { mutableStateOf(AppPreferences.getYouTubeAccountAvatarUrl(context)) }
+
+    androidx.compose.runtime.LaunchedEffect(isLoggedIn) {
+        if (isLoggedIn) {
+            org.schabi.newpipe.ui.data.YouTubeAccountService.fetchAccountProfile(context)?.let { profile ->
+                name = profile.displayName
+                handle = profile.handle
+                avatarUrl = profile.avatarUrl
+            }
+        }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isLoggedIn, onClick = onLoginClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(56.dp)
+                .clip(androidx.compose.foundation.shape.CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer)
+        ) {
+            if (isLoggedIn && avatarUrl.isNotBlank()) {
+                AsyncImage(
+                    model = avatarUrl,
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                Text(
+                    text = name.firstOrNull()?.uppercase() ?: if (isLoggedIn) "G" else "T",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(14.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (isLoggedIn) name.ifBlank { "Cuenta de Google" } else "Modo Local",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            SettingsSupportingText(
+                if (isLoggedIn) handle.ifBlank { "Sincronizado con YouTube" }
+                else "Pulsa para iniciar sesión con tu cuenta de Google"
+            )
+        }
+    }
+}
