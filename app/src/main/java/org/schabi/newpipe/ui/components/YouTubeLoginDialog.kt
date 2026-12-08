@@ -55,8 +55,8 @@ fun YouTubeLoginDialog(
             alreadyCaptured = true
             onAccountConnected(
                 YouTubeAccountProfile(
-                    name = "Cuenta de YouTube",
-                    handle = "",
+                    name = "Cuenta de Google",
+                    email = "",
                     avatarUrl = "",
                     cookies = cookies
                 )
@@ -71,9 +71,11 @@ fun YouTubeLoginDialog(
                     var avatar = img ? (img.src || '') : '';
                     var labelBtn = document.querySelector('button[aria-label*="Cuenta"], button[aria-label*="Account"]');
                     var rawLabel = labelBtn ? (labelBtn.getAttribute('aria-label') || '') : '';
-                    return JSON.stringify({ avatar: avatar, label: rawLabel });
+                    var emailMatch = document.body.innerText.match(/[a-zA-Z0-9._%+-]+@gmail\.com/);
+                    var email = emailMatch ? emailMatch[0] : '';
+                    return JSON.stringify({ avatar: avatar, label: rawLabel, email: email });
                 } catch (e) {
-                    return JSON.stringify({ avatar: '', label: '' });
+                    return JSON.stringify({ avatar: '', label: '', email: '' });
                 }
             })();
         """.trimIndent()
@@ -82,7 +84,8 @@ fun YouTubeLoginDialog(
             if (alreadyCaptured) return@evaluateJavascript
             alreadyCaptured = true
             var avatarUrl = ""
-            var parsedName = "Cuenta de YouTube"
+            var parsedName = "Cuenta de Google"
+            var parsedEmail = ""
             runCatching {
                 val cleaned = rawResult
                     ?.trim()
@@ -92,17 +95,20 @@ fun YouTubeLoginDialog(
                 if (!cleaned.isNullOrBlank()) {
                     val obj = JSONObject(cleaned)
                     avatarUrl = obj.optString("avatar", "")
+                    parsedEmail = obj.optString("email", "")
                     val lbl = obj.optString("label", "")
                     if (lbl.contains(":")) {
                         val candidate = lbl.substringAfter(":").trim()
                         if (candidate.isNotBlank()) parsedName = candidate
+                    } else if (parsedEmail.isNotBlank()) {
+                        parsedName = parsedEmail.substringBefore("@")
                     }
                 }
             }
             onAccountConnected(
                 YouTubeAccountProfile(
                     name = parsedName,
-                    handle = "",
+                    email = parsedEmail,
                     avatarUrl = avatarUrl,
                     cookies = cookies
                 )
@@ -120,7 +126,7 @@ fun YouTubeLoginDialog(
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 TopAppBar(
-                    title = { Text("Iniciar sesión en YouTube") },
+                    title = { Text("Iniciar sesión con Google") },
                     navigationIcon = {
                         IconButton(onClick = onDismiss) {
                             Icon(Icons.Default.Close, contentDescription = "Cerrar")
@@ -130,7 +136,8 @@ fun YouTubeLoginDialog(
                         TextButton(onClick = {
                             val cookieMgr = CookieManager.getInstance()
                             cookieMgr.flush()
-                            val ytCookies = cookieMgr.getCookie("https://m.youtube.com").orEmpty()
+                            val ytCookies = cookieMgr.getCookie("https://www.youtube.com")
+                                ?: cookieMgr.getCookie("https://m.youtube.com").orEmpty()
                             captureProfileFromWebView(webViewRef, ytCookies)
                         }) {
                             Icon(Icons.Default.Check, contentDescription = null)
@@ -183,7 +190,8 @@ fun YouTubeLoginDialog(
                                         if (currentUrl.contains("youtube.com")) {
                                             val cookieMgr = CookieManager.getInstance()
                                             cookieMgr.flush()
-                                            val cookies = cookieMgr.getCookie("https://m.youtube.com").orEmpty()
+                                            val cookies = cookieMgr.getCookie("https://www.youtube.com")
+                                                ?: cookieMgr.getCookie("https://m.youtube.com").orEmpty()
                                             if (cookies.contains("SAPISID=") || cookies.contains("__Secure-3PSID=")) {
                                                 view?.postDelayed({
                                                     captureProfileFromWebView(view, cookies)
