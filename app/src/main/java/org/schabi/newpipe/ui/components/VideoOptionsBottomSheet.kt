@@ -34,16 +34,13 @@ import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -73,7 +70,6 @@ private data class VideoMenuAction(
     val onClick: () -> Unit
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideoOptionsBottomSheet(
     video: VideoItem,
@@ -85,16 +81,15 @@ fun VideoOptionsBottomSheet(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    var visible by remember { mutableStateOf(false) }
+    var itemsVisible by remember { mutableStateOf(false) }
     var isWorking by remember { mutableStateOf(false) }
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var playlists by remember { mutableStateOf<List<PlaylistItem>>(emptyList()) }
     var newPlaylistName by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        visible = true
+        itemsVisible = true
     }
 
     val actions = listOf(
@@ -166,12 +161,14 @@ fun VideoOptionsBottomSheet(
             title = "Compartir",
             icon = Icons.Default.Share,
             onClick = {
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, video.title)
-                    putExtra(Intent.EXTRA_TEXT, video.url)
+                runCatching {
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, video.title)
+                        putExtra(Intent.EXTRA_TEXT, video.url)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Compartir"))
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "Compartir"))
                 onDismiss()
             }
         ),
@@ -228,21 +225,18 @@ fun VideoOptionsBottomSheet(
         )
     )
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState
-    ) {
+    SafeBottomSheet(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(bottom = 20.dp)
+                .padding(bottom = 16.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .padding(horizontal = 20.dp, vertical = 6.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -296,10 +290,10 @@ fun VideoOptionsBottomSheet(
 
             actions.forEachIndexed { index, action ->
                 AnimatedVisibility(
-                    visible = visible,
-                    enter = fadeIn(animationSpec = tween(durationMillis = 180, delayMillis = index * 25)) +
+                    visible = itemsVisible,
+                    enter = fadeIn(animationSpec = tween(durationMillis = 160, delayMillis = index * 20)) +
                         slideInVertically(
-                            animationSpec = tween(durationMillis = 220, delayMillis = index * 25),
+                            animationSpec = tween(durationMillis = 200, delayMillis = index * 20),
                             initialOffsetY = { it / 3 }
                         )
                 ) {
