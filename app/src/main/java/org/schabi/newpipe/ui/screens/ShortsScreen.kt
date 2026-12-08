@@ -615,10 +615,10 @@ fun ShortsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    SafeOutlinedTextField(
+                                    OutlinedTextField(
                                         value = commentDraft,
                                         onValueChange = { commentDraft = it },
-                                        placeholder = "Añade un comentario público...",
+                                        placeholder = { Text("Añade un comentario público...") },
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -754,11 +754,10 @@ fun ShortsScreen(
                         title = { Text("Guardar en lista local") },
                         text = {
                             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                                SafeOutlinedTextField(
+                                OutlinedTextField(
                                     value = newPlaylistName,
                                     onValueChange = { newPlaylistName = it },
-                                    label = "Nueva lista",
-                                    placeholder = "Nombre de la lista...",
+                                    label = { Text("Nueva lista") },
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
