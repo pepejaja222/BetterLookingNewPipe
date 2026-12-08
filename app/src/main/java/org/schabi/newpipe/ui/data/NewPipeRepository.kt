@@ -38,7 +38,7 @@ object NewPipeRepository {
     }
 
     private fun StreamInfoItem.toVideoItem(): VideoItem {
-        val bestThumb = thumbnailUrl.orEmpty()
+        val bestThumb = thumbnails.lastOrNull()?.url.orEmpty()
         return VideoItem(
             title = name ?: "Sin título",
             channel = uploaderName ?: "Canal desconocido",
