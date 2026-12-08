@@ -747,7 +747,27 @@ object YouTubeAccountService {
             channelAvatarUrl = normalizeImageUrl(rawAvatar)
         )
     }
-
+    private fun extractLockupDuration(lockup: JSONObject): String {
+        val overlays = lockup.optJSONObject("contentImage")
+            ?.optJSONObject("thumbnailViewModel")
+            ?.optJSONArray("overlays") ?: return ""
+        for (i in 0 until overlays.length()) {
+            val badges = overlays.optJSONObject(i)
+                ?.optJSONObject("thumbnailOverlayBadgeViewModel")
+                ?.optJSONArray("thumbnailBadges") ?: continue
+            for (j in 0 until badges.length()) {
+                val text = badges.optJSONObject(j)
+                    ?.optJSONObject("thumbnailBadgeViewModel")
+                    ?.optString("text")
+                    .orEmpty()
+                    .trim()
+                if (text.contains(":") || text.equals("LIVE", true) || text.equals("EN DIRECTO", true)) {
+                    return text
+                }
+            }
+        }
+        return ""
+    }
     private fun parseReelItemRenderer(reel: JSONObject): VideoItem? {
         val videoId = reel.optString("videoId").takeIf { it.isNotBlank() } ?: return null
         val title = readText(reel.optJSONObject("headline")).ifBlank { "YouTube Short" }
