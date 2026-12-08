@@ -615,10 +615,10 @@ fun ShortsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    OutlinedTextField(
+                                    SafeOutlinedTextField(
                                         value = commentDraft,
                                         onValueChange = { commentDraft = it },
-                                        placeholder = { Text("Añade un comentario público...") },
+                                        placeholder = "Añade un comentario público...",
                                         singleLine = true,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -754,13 +754,13 @@ fun ShortsScreen(
                         title = { Text("Guardar en lista local") },
                         text = {
                             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                                OutlinedTextField(
-                                    value = newPlaylistName,
-                                    onValueChange = { newPlaylistName = it },
-                                    label = { Text("Nueva lista") },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
+                                SafeOutlinedTextField(
+                                        value = commentDraft,
+                                        onValueChange = { commentDraft = it },
+                                        placeholder = "Añade un comentario público...",
+                                        singleLine = true,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 if (newPlaylistName.isNotBlank()) {
                                     TextButton(onClick = {
                                         val name = newPlaylistName.trim()
