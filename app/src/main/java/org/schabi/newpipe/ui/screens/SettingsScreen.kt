@@ -175,10 +175,10 @@ fun SettingsScreen(
             }
         )
 
-        OutlinedTextField(
+        SafeOutlinedTextField(
             value = filterQuery,
             onValueChange = { filterQuery = it },
-            placeholder = { Text("Buscar ajuste...") },
+            placeholder = "Buscar ajuste...",
             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
             trailingIcon = {
                 if (filterQuery.isNotEmpty()) {
