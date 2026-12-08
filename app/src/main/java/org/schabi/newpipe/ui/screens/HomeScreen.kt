@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
@@ -32,11 +34,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,9 +58,24 @@ import org.schabi.newpipe.ui.data.FeedRefreshInterval
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoItem
 
+class PersistentFeedState {
+    var videos by mutableStateOf<List<VideoItem>>(emptyList())
+    var pageIndex by mutableIntStateOf(0)
+    var hasMore by mutableStateOf(true)
+    var isInitialLoading by mutableStateOf(false)
+    var isRefreshing by mutableStateOf(false)
+    var isLoadingMore by mutableStateOf(false)
+    var errorMessage by mutableStateOf<String?>(null)
+    var isSearching by mutableStateOf(false)
+    var searchQuery by mutableStateOf("")
+    var lastLoadedAtMs by mutableStateOf(0L)
+    val listState = LazyListState()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
+    feedState: PersistentFeedState,
     onOpenVideo: (String) -> Unit,
     onLongPressVideo: (VideoItem) -> Unit,
     onOpenChannel: (String) -> Unit
@@ -66,39 +84,59 @@ fun HomeScreen(
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
+    val refreshInterval = remember { AppPreferences.getFeedRefreshInterval(context) }
 
-    var refreshInterval by remember { mutableStateOf(AppPreferences.getFeedRefreshInterval(context)) }
-    var isSearching by rememberSaveable { mutableStateOf(false) }
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
-    var isRefreshing by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    fun loadFeed(fromPull: Boolean = false, silent: Boolean = false) {
+    fun loadInitialOrRefresh(fromPull: Boolean = false, silent: Boolean = false) {
+        if (feedState.isInitialLoading || feedState.isRefreshing) return
         scope.launch {
             if (fromPull) {
-                isRefreshing = true
+                feedState.isRefreshing = true
             } else if (!silent) {
-                isLoading = true
-                errorMessage = null
+                feedState.isInitialLoading = true
+                feedState.errorMessage = null
             }
 
-            NewPipeRepository.loadPersonalizedFeed(context)
-                .onSuccess { newList ->
-                    if (newList.isNotEmpty() || !silent) {
-                        videos = newList
-                    }
-                    errorMessage = null
+            NewPipeRepository.loadPersonalizedFeedPage(
+                context = context,
+                pageIndex = 0,
+                excludeUrls = emptySet()
+            ).onSuccess { newList ->
+                if (newList.isNotEmpty()) {
+                    feedState.videos = newList
+                    feedState.pageIndex = 1
+                    feedState.hasMore = true
+                    feedState.lastLoadedAtMs = System.currentTimeMillis()
                 }
-                .onFailure {
-                    if (!silent && !fromPull) {
-                        errorMessage = it.localizedMessage ?: "Error al cargar el feed"
-                    }
+                feedState.errorMessage = null
+            }.onFailure { err ->
+                if (!silent && feedState.videos.isEmpty()) {
+                    feedState.errorMessage = err.localizedMessage ?: "No se pudo conectar con YouTube"
                 }
+            }
 
-            isLoading = false
-            isRefreshing = false
+            feedState.isInitialLoading = false
+            feedState.isRefreshing = false
+        }
+    }
+
+    fun loadNextPage() {
+        if (feedState.isSearching || feedState.isLoadingMore || feedState.isInitialLoading || !feedState.hasMore) return
+        scope.launch {
+            feedState.isLoadingMore = true
+            val existing = feedState.videos.map { it.url }.toSet()
+            NewPipeRepository.loadPersonalizedFeedPage(
+                context = context,
+                pageIndex = feedState.pageIndex,
+                excludeUrls = existing
+            ).onSuccess { more ->
+                if (more.isEmpty()) {
+                    feedState.hasMore = false
+                } else {
+                    feedState.videos = (feedState.videos + more).distinctBy { it.url }
+                    feedState.pageIndex += 1
+                }
+            }
+            feedState.isLoadingMore = false
         }
     }
 
@@ -107,41 +145,57 @@ fun HomeScreen(
         if (trimmed.isEmpty()) return
         focusManager.clearFocus()
         scope.launch {
-            isLoading = true
-            errorMessage = null
+            feedState.isInitialLoading = true
+            feedState.errorMessage = null
             NewPipeRepository.searchVideos(trimmed)
-                .onSuccess { videos = it }
-                .onFailure { errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
-            isLoading = false
+                .onSuccess { feedState.videos = it }
+                .onFailure { feedState.errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
+            feedState.isInitialLoading = false
         }
     }
 
+    // Solo carga la primera vez si el feed está vacío; si vuelves desde otra pestaña, conserva el estado tal cual
     LaunchedEffect(Unit) {
-        refreshInterval = AppPreferences.getFeedRefreshInterval(context)
-        if (videos.isEmpty()) {
-            loadFeed()
-        } else if (refreshInterval == FeedRefreshInterval.REALTIME) {
-            loadFeed(silent = true)
+        if (feedState.videos.isEmpty() && !feedState.isSearching) {
+            loadInitialOrRefresh()
         }
     }
 
-    LaunchedEffect(isSearching, refreshInterval) {
-        if (!isSearching && refreshInterval.intervalMillis > 0L) {
+    // Actualización automática silenciosa solo si ha pasado el intervalo configurado
+    LaunchedEffect(feedState.isSearching, refreshInterval) {
+        if (!feedState.isSearching && refreshInterval.intervalMillis > 0L) {
             while (true) {
                 delay(refreshInterval.intervalMillis)
-                loadFeed(silent = true)
+                val elapsed = System.currentTimeMillis() - feedState.lastLoadedAtMs
+                if (elapsed >= refreshInterval.intervalMillis && feedState.listState.firstVisibleItemIndex == 0) {
+                    loadInitialOrRefresh(silent = true)
+                }
             }
         }
     }
 
-    LaunchedEffect(isSearching) {
-        if (isSearching) {
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val total = feedState.listState.layoutInfo.totalItemsCount
+            val lastVisible = feedState.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastVisible >= total - 4
+        }
+    }
+
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) {
+            loadNextPage()
+        }
+    }
+
+    LaunchedEffect(feedState.isSearching) {
+        if (feedState.isSearching) {
             runCatching { focusRequester.requestFocus() }
         }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        if (isSearching) {
+        if (feedState.isSearching) {
             Surface(
                 tonalElevation = 3.dp,
                 modifier = Modifier
@@ -156,9 +210,10 @@ fun HomeScreen(
                 ) {
                     IconButton(onClick = {
                         focusManager.clearFocus()
-                        isSearching = false
-                        searchQuery = ""
-                        loadFeed()
+                        feedState.isSearching = false
+                        feedState.searchQuery = ""
+                        feedState.videos = emptyList()
+                        loadInitialOrRefresh()
                     }) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -178,7 +233,7 @@ fun HomeScreen(
                             modifier = Modifier.padding(horizontal = 16.dp)
                         ) {
                             Box(modifier = Modifier.weight(1f)) {
-                                if (searchQuery.isEmpty()) {
+                                if (feedState.searchQuery.isEmpty()) {
                                     Text(
                                         text = "Buscar en YouTube...",
                                         style = MaterialTheme.typography.bodyLarge,
@@ -186,8 +241,8 @@ fun HomeScreen(
                                     )
                                 }
                                 BasicTextField(
-                                    value = searchQuery,
-                                    onValueChange = { searchQuery = it },
+                                    value = feedState.searchQuery,
+                                    onValueChange = { feedState.searchQuery = it },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                                         color = MaterialTheme.colorScheme.onSurface
@@ -195,7 +250,7 @@ fun HomeScreen(
                                     cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                     keyboardActions = KeyboardActions(
-                                        onSearch = { runSearch(searchQuery) }
+                                        onSearch = { runSearch(feedState.searchQuery) }
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -203,8 +258,8 @@ fun HomeScreen(
                                 )
                             }
 
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
+                            if (feedState.searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { feedState.searchQuery = "" }) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "Limpiar texto"
@@ -214,7 +269,7 @@ fun HomeScreen(
                         }
                     }
 
-                    IconButton(onClick = { runSearch(searchQuery) }) {
+                    IconButton(onClick = { runSearch(feedState.searchQuery) }) {
                         Icon(
                             imageVector = Icons.Default.Search,
                             contentDescription = "Buscar"
@@ -228,7 +283,7 @@ fun HomeScreen(
                     Text("Para ti", style = MaterialTheme.typography.titleLarge)
                 },
                 actions = {
-                    IconButton(onClick = { isSearching = true }) {
+                    IconButton(onClick = { feedState.isSearching = true }) {
                         Icon(Icons.Default.Search, contentDescription = "Buscar")
                     }
                 }
@@ -236,12 +291,12 @@ fun HomeScreen(
         }
 
         PullToRefreshBox(
-            isRefreshing = isRefreshing,
+            isRefreshing = feedState.isRefreshing,
             onRefresh = {
-                if (isSearching && searchQuery.isNotBlank()) {
-                    runSearch(searchQuery)
+                if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
+                    runSearch(feedState.searchQuery)
                 } else {
-                    loadFeed(fromPull = true)
+                    loadInitialOrRefresh(fromPull = true)
                 }
             },
             modifier = Modifier
@@ -249,12 +304,12 @@ fun HomeScreen(
                 .fillMaxWidth()
         ) {
             when {
-                isLoading && videos.isEmpty() -> {
+                feedState.isInitialLoading && feedState.videos.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxSize()) {
                         CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                     }
                 }
-                errorMessage != null && videos.isEmpty() -> {
+                feedState.errorMessage != null && feedState.videos.isEmpty() -> {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -263,22 +318,22 @@ fun HomeScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
-                            text = errorMessage ?: "Error desconocido",
+                            text = feedState.errorMessage ?: "No se pudo cargar el contenido",
                             color = MaterialTheme.colorScheme.error
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         Button(onClick = {
-                            if (isSearching && searchQuery.isNotBlank()) {
-                                runSearch(searchQuery)
+                            if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
+                                runSearch(feedState.searchQuery)
                             } else {
-                                loadFeed()
+                                loadInitialOrRefresh()
                             }
                         }) {
                             Text("Reintentar")
                         }
                     }
                 }
-                videos.isEmpty() -> {
+                feedState.videos.isEmpty() -> {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -293,14 +348,30 @@ fun HomeScreen(
                     }
                 }
                 else -> {
-                    LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        items(videos) { video ->
+                    LazyColumn(
+                        state = feedState.listState,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(feedState.videos, key = { it.url }) { video ->
                             VideoCard(
                                 video = video,
                                 onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
                                 onLongClick = { onLongPressVideo(video) },
                                 onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
                             )
+                        }
+
+                        if (feedState.isLoadingMore) {
+                            item {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 16.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                }
+                            }
                         }
                     }
                 }
