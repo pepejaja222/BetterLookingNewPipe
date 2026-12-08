@@ -328,12 +328,11 @@ private suspend fun loadDownloadedFiles(context: Context): List<DownloadedMediaI
         queryMediaStore(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isAudio = false)
         queryMediaStore(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, isAudio = true)
 
-        val candidateDirs = listOf(
+        val candidateDirs = listOfNotNull(
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "NewPipe"),
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "NewPipe"),
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), "NewPipe"),
             context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { File(it, "NewPipe") }
-        )
         )
 
         val audioExtensions = setOf("m4a", "mp3", "opus", "ogg", "webm", "aac", "wav")
