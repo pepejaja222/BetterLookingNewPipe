@@ -201,7 +201,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
-                dao.listAll().blockingFirst(mutableListOf()).map { entity ->
+                dao.getAll().blockingFirst(mutableListOf()).map { entity ->
                     SubscriptionItem(
                         serviceId = entity.serviceId,
                         name = entity.name ?: "Canal",
