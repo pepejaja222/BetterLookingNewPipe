@@ -49,6 +49,32 @@ fun YouTubeLoginDialog(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var alreadyCaptured by remember { mutableStateOf(false) }
 
+    fun collectMergedYouTubeCookies(): String {
+        val cookieMgr = CookieManager.getInstance()
+        cookieMgr.flush()
+        val domains = listOf(
+            "https://www.youtube.com",
+            "https://m.youtube.com",
+            "https://youtube.com"
+        )
+        val cookieMap = linkedMapOf<String, String>()
+        for (domain in domains) {
+            val raw = cookieMgr.getCookie(domain).orEmpty()
+            raw.split(";").forEach { part ->
+                val trimmed = part.trim()
+                val eqIdx = trimmed.indexOf('=')
+                if (eqIdx > 0) {
+                    val key = trimmed.substring(0, eqIdx).trim()
+                    val value = trimmed.substring(eqIdx + 1).trim()
+                    if (key.isNotEmpty() && value.isNotEmpty()) {
+                        cookieMap[key] = value
+                    }
+                }
+            }
+        }
+        return cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
     fun captureProfileFromWebView(view: WebView?, cookies: String) {
         if (alreadyCaptured) return
         if (view == null) {
@@ -134,11 +160,8 @@ fun YouTubeLoginDialog(
                     },
                     actions = {
                         TextButton(onClick = {
-                            val cookieMgr = CookieManager.getInstance()
-                            cookieMgr.flush()
-                            val ytCookies = cookieMgr.getCookie("https://www.youtube.com")
-                                ?: cookieMgr.getCookie("https://m.youtube.com").orEmpty()
-                            captureProfileFromWebView(webViewRef, ytCookies)
+                            val mergedCookies = collectMergedYouTubeCookies()
+                            captureProfileFromWebView(webViewRef, mergedCookies)
                         }) {
                             Icon(Icons.Default.Check, contentDescription = null)
                             Text("Listo")
@@ -188,13 +211,13 @@ fun YouTubeLoginDialog(
                                         isLoading = false
                                         val currentUrl = url.orEmpty()
                                         if (currentUrl.contains("youtube.com")) {
-                                            val cookieMgr = CookieManager.getInstance()
-                                            cookieMgr.flush()
-                                            val cookies = cookieMgr.getCookie("https://www.youtube.com")
-                                                ?: cookieMgr.getCookie("https://m.youtube.com").orEmpty()
-                                            if (cookies.contains("SAPISID=") || cookies.contains("__Secure-3PSID=")) {
+                                            val mergedCookies = collectMergedYouTubeCookies()
+                                            if (mergedCookies.contains("SAPISID=") ||
+                                                mergedCookies.contains("__Secure-3PSID=") ||
+                                                mergedCookies.contains("__Secure-3PAPISID=")
+                                            ) {
                                                 view?.postDelayed({
-                                                    captureProfileFromWebView(view, cookies)
+                                                    captureProfileFromWebView(view, mergedCookies)
                                                 }, 1200L)
                                             }
                                         }
