@@ -127,6 +127,7 @@ configure<ApplicationExtension> {
         viewBinding = true
         buildConfig = true
         resValues = true
+        compose true
     }
 
     packaging {
