@@ -1,7 +1,10 @@
 package org.schabi.newpipe.ui.screens
 
 import android.content.Intent
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.view.TextureView
 import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -65,6 +68,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -76,15 +80,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.stream.StreamInfo
@@ -96,6 +101,7 @@ import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.PlaylistItem
 import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoItem
+import org.schabi.newpipe.ui.data.VideoQualityOption
 import org.schabi.newpipe.ui.data.YouTubeAccountService
 
 class PersistentShortsState {
@@ -120,17 +126,77 @@ fun ShortsScreen(
     val scope = rememberCoroutineScope()
     val isGoogleAccount = AppPreferences.isYouTubeAccountLoggedIn(context)
 
+    val httpDataSourceFactory = remember {
+        DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .setDefaultRequestProperties(
+                mapOf(
+                    "Referer" to "https://www.youtube.com/",
+                    "Origin" to "https://www.youtube.com"
+                )
+            )
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(12_000)
+    }
+
+    var hasRenderedFirstFrame by remember { mutableStateOf(false) }
+    var isBuffering by remember { mutableStateOf(true) }
+    var candidateStreams by remember { mutableStateOf<List<VideoQualityOption>>(emptyList()) }
+    var streamAttemptIndex by remember { mutableIntStateOf(0) }
+    var videoWidth by remember { mutableIntStateOf(0) }
+    var videoHeight by remember { mutableIntStateOf(0) }
+
     val shortsPlayer = remember(context) {
         val fastControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(8_000, 30_000, 500, 1_000)
+            .setBufferDurationsMs(6_000, 25_000, 500, 1_000)
+            .setPrioritizeTimeOverSizeThresholds(true)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(fastControl)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(httpDataSourceFactory))
             .build()
             .apply {
                 repeatMode = Player.REPEAT_MODE_ONE
                 playWhenReady = true
             }
+    }
+
+    DisposableEffect(shortsPlayer) {
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
+                isBuffering = false
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    isBuffering = false
+                }
+            }
+
+            override fun onVideoSizeChanged(size: VideoSize) {
+                if (size.width > 0 && size.height > 0) {
+                    videoWidth = size.width
+                    videoHeight = size.height
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                // Si falla una pista (p. ej. 403 en videoOnly), probar la siguiente automáticamente
+                if (streamAttemptIndex + 1 < candidateStreams.size) {
+                    streamAttemptIndex += 1
+                } else {
+                    isBuffering = false
+                }
+            }
+        }
+        shortsPlayer.addListener(listener)
+        onDispose {
+            shortsPlayer.removeListener(listener)
+            shortsPlayer.release()
+        }
     }
 
     var isPausedByUser by remember { mutableStateOf(false) }
@@ -147,12 +213,6 @@ fun ShortsScreen(
     var showPlaylistDialog by remember { mutableStateOf(false) }
     var playlists by remember { mutableStateOf<List<PlaylistItem>>(emptyList()) }
     var newPlaylistName by remember { mutableStateOf("") }
-
-    DisposableEffect(shortsPlayer) {
-        onDispose {
-            shortsPlayer.release()
-        }
-    }
 
     LaunchedEffect(isActiveTab) {
         if (!isActiveTab) {
@@ -265,40 +325,61 @@ fun ShortsScreen(
                     val target = activeShort ?: return@LaunchedEffect
                     if (!isActiveTab) return@LaunchedEffect
 
+                    hasRenderedFirstFrame = false
+                    isBuffering = true
                     isPausedByUser = false
                     currentRating = "NONE"
                     currentDetails = null
+                    candidateStreams = emptyList()
+                    streamAttemptIndex = 0
                     shortsPlayer.stop()
                     shortsPlayer.clearMediaItems()
 
-                    NewPipeRepository.loadVideoDetails(target.url, context)
+                    val watchUrl = NewPipeRepository.normalizeYouTubeWatchUrl(target.url)
+                    NewPipeRepository.loadVideoDetails(watchUrl, context)
                         .onSuccess { details ->
                             currentDetails = details
                             val chUrl = details.channelUrl.ifBlank { target.channelUrl }
                             isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
 
-                            val chosen = details.qualities.firstOrNull {
-                                it.label.contains("720") || it.label.contains("480")
-                            } ?: details.qualities.firstOrNull()
+                            // Priorizar flujos combinados MP4 (ultra fiables), luego HLS y después HD separado
+                            val muxed = details.qualities.filter { it.audioUrl == null && !it.videoUrl.contains(".m3u8") }
+                            val hls = details.qualities.filter { it.videoUrl.contains(".m3u8") }
+                            val merged = details.qualities.filter { it.audioUrl != null }
 
-                            if (chosen != null && chosen.videoUrl.isNotBlank()) {
-                                val dataSourceFactory = DefaultHttpDataSource.Factory()
-                                    .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")
-                                val audioUrl = chosen.audioUrl
-                                if (!audioUrl.isNullOrBlank()) {
-                                    val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                                        .createMediaSource(MediaItem.fromUri(chosen.videoUrl))
-                                    val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                                        .createMediaSource(MediaItem.fromUri(audioUrl))
-                                    shortsPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
-                                } else {
-                                    shortsPlayer.setMediaItem(MediaItem.fromUri(chosen.videoUrl))
-                                }
-                                shortsPlayer.prepare()
-                                if (isActiveTab) shortsPlayer.play()
-                            }
-                            NewPipeRepository.markVideoAsWatched(context, target.url)
+                            val ordered = (muxed + hls + merged).distinctBy { it.videoUrl }
+                            candidateStreams = ordered
+                            streamAttemptIndex = 0
+                            NewPipeRepository.markVideoAsWatched(context, watchUrl)
                         }
+                        .onFailure {
+                            isBuffering = false
+                        }
+                }
+
+                LaunchedEffect(candidateStreams, streamAttemptIndex, isActiveTab) {
+                    if (!isActiveTab) return@LaunchedEffect
+                    val chosen = candidateStreams.getOrNull(streamAttemptIndex) ?: return@LaunchedEffect
+                    if (chosen.videoUrl.isBlank()) return@LaunchedEffect
+
+                    hasRenderedFirstFrame = false
+                    isBuffering = true
+                    shortsPlayer.stop()
+                    shortsPlayer.clearMediaItems()
+
+                    val audioUrl = chosen.audioUrl
+                    if (!audioUrl.isNullOrBlank()) {
+                        val videoSource = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+                            .createMediaSource(MediaItem.fromUri(chosen.videoUrl))
+                        val audioSource = ProgressiveMediaSource.Factory(httpDataSourceFactory)
+                            .createMediaSource(MediaItem.fromUri(audioUrl))
+                        shortsPlayer.setMediaSource(MergingMediaSource(videoSource, audioSource))
+                    } else {
+                        shortsPlayer.setMediaItem(MediaItem.fromUri(chosen.videoUrl))
+                    }
+                    shortsPlayer.prepare()
+                    shortsPlayer.playWhenReady = !isPausedByUser
+                    if (!isPausedByUser) shortsPlayer.play()
                 }
 
                 VerticalPager(
@@ -326,6 +407,7 @@ fun ShortsScreen(
                                 }
                             }
                     ) {
+                        // Miniatura siempre visible como fondo mientras carga el primer fotograma
                         AsyncImage(
                             model = shortItem.thumbnailUrl,
                             contentDescription = shortItem.title,
@@ -333,21 +415,49 @@ fun ShortsScreen(
                             modifier = Modifier.fillMaxSize()
                         )
 
+                        // TextureView hardware-accelerated (evita pantalla negra de SurfaceView en Pager)
                         if (isCurrentPage) {
                             AndroidView(
                                 factory = { ctx ->
-                                    PlayerView(ctx).apply {
-                                        useController = false
-                                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                                        player = shortsPlayer
+                                    TextureView(ctx).apply {
+                                        isOpaque = false
+                                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                                shortsPlayer.setVideoTextureView(this@apply)
+                                                applyCenterCropMatrix(this@apply, w, h, videoWidth, videoHeight)
+                                            }
+
+                                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                                applyCenterCropMatrix(this@apply, w, h, videoWidth, videoHeight)
+                                            }
+
+                                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                shortsPlayer.clearVideoTextureView(this@apply)
+                                                return true
+                                            }
+
+                                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                        }
                                     }
                                 },
-                                update = { view ->
-                                    if (view.player !== shortsPlayer) {
-                                        view.player = shortsPlayer
+                                update = { tv ->
+                                    if (tv.isAvailable) {
+                                        shortsPlayer.setVideoTextureView(tv)
+                                        applyCenterCropMatrix(tv, tv.width, tv.height, videoWidth, videoHeight)
                                     }
                                 },
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .alpha(if (hasRenderedFirstFrame) 1f else 0f)
+                            )
+                        }
+
+                        if (isCurrentPage && isBuffering && !hasRenderedFirstFrame) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .align(Alignment.Center)
                             )
                         }
 
@@ -837,6 +947,31 @@ fun ShortsScreen(
             }
         }
     }
+}
+
+private fun applyCenterCropMatrix(
+    textureView: TextureView,
+    viewWidth: Int,
+    viewHeight: Int,
+    videoWidth: Int,
+    videoHeight: Int
+) {
+    if (viewWidth <= 0 || viewHeight <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+    val viewRatio = viewWidth.toFloat() / viewHeight.toFloat()
+    val videoRatio = videoWidth.toFloat() / videoHeight.toFloat()
+    val scaleX: Float
+    val scaleY: Float
+    if (videoRatio > viewRatio) {
+        scaleX = videoRatio / viewRatio
+        scaleY = 1f
+    } else {
+        scaleX = 1f
+        scaleY = viewRatio / videoRatio
+    }
+    val matrix = Matrix().apply {
+        setScale(scaleX, scaleY, viewWidth / 2f, viewHeight / 2f)
+    }
+    textureView.setTransform(matrix)
 }
 
 @Composable
