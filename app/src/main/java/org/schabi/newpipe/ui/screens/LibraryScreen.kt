@@ -16,27 +16,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.PlaylistPlay
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -55,20 +50,20 @@ import org.schabi.newpipe.ui.data.VideoItem
 @Composable
 fun LibraryScreen(
     onOpenVideo: (String) -> Unit,
+    onLongPressVideo: (VideoItem) -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedTab by remember { mutableIntStateOf(0) }
     var history by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var playlists by remember { mutableStateOf<List<PlaylistItem>>(emptyList()) }
-    var activePlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
+    var selectedPlaylist by remember { mutableStateOf<PlaylistItem?>(null) }
     var playlistVideos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
 
-    fun loadLibrary() {
+    fun loadData() {
         scope.launch {
             isLoading = true
             history = NewPipeRepository.getHistory(context).getOrDefault(emptyList())
@@ -77,155 +72,167 @@ fun LibraryScreen(
         }
     }
 
-    fun openPlaylist(playlist: PlaylistItem) {
-        activePlaylist = playlist
-        scope.launch {
-            isLoading = true
-            playlistVideos = NewPipeRepository.getPlaylistVideos(context, playlist.id)
-                .getOrDefault(emptyList())
-            isLoading = false
-        }
-    }
+    LaunchedEffect(Unit) { loadData() }
 
-    LaunchedEffect(Unit) { loadLibrary() }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        TopAppBar(
-            title = {
-                Text(activePlaylist?.name ?: "Biblioteca")
-            },
-            navigationIcon = {
-                if (activePlaylist != null) {
-                    IconButton(onClick = { activePlaylist = null }) {
+    val activePlaylist = selectedPlaylist
+    if (activePlaylist != null) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            TopAppBar(
+                title = { Text(activePlaylist.name) },
+                navigationIcon = {
+                    IconButton(onClick = { selectedPlaylist = null }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Volver")
                     }
                 }
-            },
-            actions = {
-                IconButton(onClick = {
-                    val pl = activePlaylist
-                    if (pl != null) openPlaylist(pl) else loadLibrary()
-                }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Actualizar")
+            )
+            if (playlistVideos.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "Esta lista está vacía",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Default.Settings, contentDescription = "Ajustes")
+            } else {
+                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                    items(playlistVideos) { video ->
+                        CompactVideoCard(
+                            video = video,
+                            onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                            onLongClick = { onLongPressVideo(video) }
+                        )
+                    }
                 }
-            }
-        )
-
-        if (activePlaylist == null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onOpenDownloads,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Default.Download, contentDescription = null)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Descargas")
-                }
-            }
-
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    text = { Text("Historial") },
-                    icon = { Icon(Icons.Default.History, contentDescription = null) }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    text = { Text("Listas") },
-                    icon = { Icon(Icons.Default.PlaylistPlay, contentDescription = null) }
-                )
             }
         }
+        return
+    }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                isLoading -> {
-                    CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                }
-                activePlaylist != null -> {
-                    if (playlistVideos.isEmpty()) {
-                        EmptyLibraryState("Esta lista no tiene videos todavía")
-                    } else {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(playlistVideos) { video ->
-                                CompactVideoCard(
-                                    video = video,
-                                    onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) }
+    Column(modifier = Modifier.fillMaxSize()) {
+        TopAppBar(
+            title = { Text("Tú") }
+        )
+
+        if (isLoading) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                item {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Surface(
+                            tonalElevation = 2.dp,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenDownloads() }
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("Descargas", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Videos y audios",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Surface(
+                            tonalElevation = 2.dp,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onOpenSettings() }
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Icon(
+                                    imageVector = Icons.Default.Settings,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text("Ajustes", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Tema, feed y copias",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
                     }
                 }
-                selectedTab == 0 -> {
-                    if (history.isEmpty()) {
-                        EmptyLibraryState("Tu historial de reproducción está vacío")
-                    } else {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(history) { video ->
-                                CompactVideoCard(
-                                    video = video,
-                                    onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) }
-                                )
-                            }
-                        }
+
+                if (playlists.isNotEmpty()) {
+                    item {
+                        Text(
+                            text = "Tus listas de reproducción",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                        )
                     }
-                }
-                else -> {
-                    if (playlists.isEmpty()) {
-                        EmptyLibraryState("No tienes listas de reproducción locales")
-                    } else {
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(playlists) { playlist ->
-                                Surface(
-                                    tonalElevation = 1.dp,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                                        .clickable { openPlaylist(playlist) }
-                                ) {
-                                    ListItem(
-                                        headlineContent = { Text(playlist.name) },
-                                        leadingContent = {
-                                            Icon(
-                                                Icons.Default.PlaylistPlay,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    )
+                    items(playlists) { playlist ->
+                        ListItem(
+                            headlineContent = { Text(playlist.name) },
+                            leadingContent = {
+                                Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null)
+                            },
+                            modifier = Modifier.clickable {
+                                selectedPlaylist = playlist
+                                scope.launch {
+                                    playlistVideos = NewPipeRepository
+                                        .getPlaylistVideos(context, playlist.id)
+                                        .getOrDefault(emptyList())
                                 }
                             }
-                        }
+                        )
+                    }
+                }
+
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Historial", style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+
+                if (history.isEmpty()) {
+                    item {
+                        Text(
+                            text = "Todavía no has visto ningún video",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                    }
+                } else {
+                    items(history.take(40)) { video ->
+                        CompactVideoCard(
+                            video = video,
+                            onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                            onLongClick = { onLongPressVideo(video) }
+                        )
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun EmptyLibraryState(message: String) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(32.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = message,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
