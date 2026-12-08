@@ -53,7 +53,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -79,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.ui.components.YouTubeLoginDialog
+import org.schabi.newpipe.ui.components.SafeOutlinedTextField
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.FeedRefreshInterval
 import org.schabi.newpipe.ui.data.NewPipeRepository
