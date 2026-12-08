@@ -183,17 +183,18 @@ object NewPipeRepository {
         }
 
     suspend fun loadPersonalizedFeedPage(
-        if (!AppPreferences.isPersonalizedFeedEnabled(context)) {
-    return@withAutoRetry loadTrending(resetPage = pageIndex == 0)
-        .getOrDefault(emptyList())
-        .filterNot { isShortVideo(it) || it.url in existingUrls }
-        .distinctBy { it.url }
-        }
         context: Context,
         pageIndex: Int,
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
+            if (!AppPreferences.isPersonalizedFeedEnabled(context)) {
+                return@withAutoRetry loadTrending(resetPage = pageIndex == 0)
+                    .getOrDefault(emptyList())
+                    .filterNot { isShortVideo(it) || it.url in existingUrls }
+                    .distinctBy { it.url }
+            }
+
             if (YouTubeAccountService.isAccountActive(context)) {
                 val googleRecs = if (pageIndex == 0) {
                     YouTubeAccountService.fetchAccountHomeRecommendations(context)
