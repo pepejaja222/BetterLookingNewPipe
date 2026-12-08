@@ -38,7 +38,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -327,10 +326,11 @@ fun VideoOptionsBottomSheet(
             title = { Text("Añadir a lista de reproducción") },
             text = {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    OutlinedTextField(
+                    SafeOutlinedTextField(
                         value = newPlaylistName,
                         onValueChange = { newPlaylistName = it },
-                        label = { Text("Crear nueva lista") },
+                        label = "Crear nueva lista",
+                        placeholder = "Nombre de la lista...",
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
