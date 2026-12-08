@@ -99,6 +99,65 @@ object NewPipeRepository {
         }
     }
 
+    suspend fun loadPersonalizedFeed(context: Context): Result<List<VideoItem>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val subs = getSubscriptions(context).getOrDefault(emptyList())
+                val history = getHistory(context).getOrDefault(emptyList())
+
+                if (subs.isEmpty() && history.isEmpty()) {
+                    return@runCatching loadTrending().getOrThrow()
+                }
+
+                val subVideos = mutableListOf<VideoItem>()
+                subs.shuffled().take(6).forEach { sub ->
+                    if (sub.url.isNotBlank()) {
+                        runCatching {
+                            val info = ChannelInfo.getInfo(ServiceList.YouTube, sub.url)
+                            val tab = info.tabs.firstOrNull() ?: return@runCatching
+                            val items = ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
+                                .relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .take(4)
+                                .map { it.toVideoItem() }
+                            subVideos.addAll(items)
+                        }
+                    }
+                }
+
+                val relatedVideos = mutableListOf<VideoItem>()
+                history.take(5).shuffled().take(3).forEach { seedVideo ->
+                    if (seedVideo.url.isNotBlank()) {
+                        runCatching {
+                            val info = StreamInfo.getInfo(ServiceList.YouTube, seedVideo.url)
+                            val items = info.relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .take(6)
+                                .map { it.toVideoItem() }
+                            relatedVideos.addAll(items)
+                        }
+                    }
+                }
+
+                val shuffledSubs = subVideos.shuffled()
+                val shuffledRelated = relatedVideos.shuffled()
+                val combined = mutableListOf<VideoItem>()
+                val maxLen = maxOf(shuffledSubs.size, shuffledRelated.size)
+
+                for (i in 0 until maxLen) {
+                    if (i < shuffledSubs.size) combined.add(shuffledSubs[i])
+                    if (i < shuffledRelated.size) combined.add(shuffledRelated[i])
+                }
+
+                val distinctFeed = combined.distinctBy { it.url }
+                if (distinctFeed.isNotEmpty()) {
+                    distinctFeed
+                } else {
+                    loadTrending().getOrThrow()
+                }
+            }
+        }
+
     suspend fun searchVideos(query: String): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val extractor = ServiceList.YouTube.getSearchExtractor(query)
