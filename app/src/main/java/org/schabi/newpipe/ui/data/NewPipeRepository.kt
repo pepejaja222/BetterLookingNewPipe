@@ -126,8 +126,8 @@ object NewPipeRepository {
     }
 
     private suspend fun <T> withAutoRetry(
-        attempts: Int = 4,
-        initialDelayMs: Long = 350L,
+        attempts: Int = 3,
+        initialDelayMs: Long = 300L,
         block: suspend () -> T
     ): Result<T> {
         var lastError: Throwable? = null
@@ -138,7 +138,7 @@ object NewPipeRepository {
             lastError = attemptResult.exceptionOrNull()
             if (idx < attempts - 1) {
                 delay(waitMs)
-                waitMs = (waitMs * 1.8).toLong()
+                waitMs = (waitMs * 1.6).toLong()
             }
         }
         return Result.failure(lastError ?: IllegalStateException("No se pudo conectar con YouTube"))
@@ -174,16 +174,16 @@ object NewPipeRepository {
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
-            // 1. Si hay una cuenta de Google iniciada, priorizar sus recomendaciones reales de YouTube
+            // 1. Si hay cuenta de Google iniciada, cargar las recomendaciones reales de inicio
             val googleRecs = if (pageIndex == 0 && YouTubeAccountService.isAccountActive(context)) {
                 YouTubeAccountService.fetchAccountHomeRecommendations(context)
-                    .filterNot { it.url in existingUrls }
+                    .filterNot { isShortVideo(it) || it.url in existingUrls }
             } else {
                 emptyList()
             }
 
-            if (googleRecs.size >= 10) {
-                return@withAutoRetry applyShortsPolicy(context, googleRecs.distinctBy { it.url })
+            if (googleRecs.size >= 8) {
+                return@withAutoRetry googleRecs.distinctBy { it.url }
             }
 
             val subs = getSubscriptions(context).getOrDefault(emptyList())
@@ -191,15 +191,14 @@ object NewPipeRepository {
 
             if (googleRecs.isEmpty() && subs.isEmpty() && history.isEmpty()) {
                 val trending = loadTrending(resetPage = pageIndex == 0).getOrThrow()
-                return@withAutoRetry applyShortsPolicy(
-                    context,
-                    trending.distinctBy { it.url }.filterNot { it.url in existingUrls }
-                )
+                return@withAutoRetry trending
+                    .filterNot { isShortVideo(it) || it.url in existingUrls }
+                    .distinctBy { it.url }
             }
 
             val subVideos = mutableListOf<VideoItem>()
             if (subs.isNotEmpty()) {
-                val batchSize = 5
+                val batchSize = 4
                 val startIdx = (pageIndex * batchSize) % subs.size
                 val selectedSubs = (0 until minOf(batchSize, subs.size)).map { offset ->
                     subs[(startIdx + offset) % subs.size]
@@ -213,8 +212,8 @@ object NewPipeRepository {
                             val items = tabInfo.relatedItems
                                 .filterIsInstance<StreamInfoItem>()
                                 .map { it.toVideoItem() }
-                                .filterNot { it.url in existingUrls }
-                                .take(5)
+                                .filterNot { isShortVideo(it) || it.url in existingUrls }
+                                .take(4)
                             subVideos.addAll(items)
                         }
                     }
@@ -223,11 +222,11 @@ object NewPipeRepository {
 
             val relatedVideos = mutableListOf<VideoItem>()
             val seedPool = if (pageIndex == 0) {
-                (googleRecs.take(3).map { it.url } + history.take(5).map { it.url }).distinct().take(4)
+                (googleRecs.take(2).map { it.url } + history.take(4).map { it.url }).distinct().take(3)
             } else {
-                val deeperHistory = history.drop(pageIndex * 2).take(3).map { it.url }
-                val fromCurrentFeed = existingUrls.toList().shuffled().take(3)
-                (deeperHistory + fromCurrentFeed).distinct().take(4)
+                val deeperHistory = history.drop(pageIndex * 2).take(2).map { it.url }
+                val fromCurrentFeed = existingUrls.toList().shuffled().take(2)
+                (deeperHistory + fromCurrentFeed).distinct().take(3)
             }
 
             seedPool.forEach { seedUrl ->
@@ -237,8 +236,8 @@ object NewPipeRepository {
                         val items = info.relatedItems
                             .filterIsInstance<StreamInfoItem>()
                             .map { it.toVideoItem() }
-                            .filterNot { it.url in existingUrls }
-                            .take(6)
+                            .filterNot { isShortVideo(it) || it.url in existingUrls }
+                            .take(5)
                         relatedVideos.addAll(items)
                     }
                 }
@@ -256,19 +255,17 @@ object NewPipeRepository {
             }
 
             val freshItems = combined
+                .filterNot { isShortVideo(it) || it.url in existingUrls }
                 .distinctBy { it.url }
-                .filterNot { it.url in existingUrls }
 
-            val finalItems = if (freshItems.size >= 8) {
+            if (freshItems.size >= 8) {
                 freshItems
             } else {
                 val extraTrending = loadTrending(resetPage = pageIndex == 0)
                     .getOrDefault(emptyList())
-                    .filterNot { it.url in existingUrls }
+                    .filterNot { isShortVideo(it) || it.url in existingUrls }
                 (freshItems + extraTrending).distinctBy { it.url }
             }
-
-            applyShortsPolicy(context, finalItems)
         }
     }
 
@@ -280,33 +277,37 @@ object NewPipeRepository {
         withAutoRetry(attempts = 3) {
             val collected = mutableListOf<VideoItem>()
 
-            // 1. Si hay sesión de Google, cargar Shorts personalizados de la cuenta
-            if (pageIndex == 0 && YouTubeAccountService.isAccountActive(context)) {
-                collected.addAll(YouTubeAccountService.fetchAccountShorts(context))
+            // 1. Si hay cuenta de Google iniciada, obtener sus Shorts personalizados
+            if (YouTubeAccountService.isAccountActive(context)) {
+                collected.addAll(YouTubeAccountService.fetchAccountShorts(context, pageIndex))
             }
 
-            // 2. Complementar con búsqueda y canales suscritos filtrados para formato corto
-            val queries = listOf("shorts", "#shorts", "youtube shorts viral", "shorts español")
-            val query = queries[pageIndex % queries.size]
-            runCatching {
-                val extractor = ServiceList.YouTube.getSearchExtractor(query)
-                extractor.fetchPage()
-                val found = extractor.initialPage.items
-                    .filterIsInstance<StreamInfoItem>()
-                    .filter { it.duration in 1..62 || it.url.contains("/shorts/") }
-                    .map { item ->
-                        val base = item.toVideoItem()
-                        if (base.url.contains("watch?v=")) {
-                            val id = base.url.substringAfter("v=").substringBefore("&")
-                            base.copy(url = "https://www.youtube.com/shorts/$id", duration = "SHORT")
-                        } else {
-                            base
+            // 2. Complementar con búsqueda en NewPipe filtrada a formato vertical/corto
+            if (collected.size < 8) {
+                val queries = listOf("#shorts", "shorts", "youtube shorts viral", "shorts español")
+                val query = queries[pageIndex % queries.size]
+                runCatching {
+                    val extractor = ServiceList.YouTube.getSearchExtractor(query)
+                    extractor.fetchPage()
+                    val found = extractor.initialPage.items
+                        .filterIsInstance<StreamInfoItem>()
+                        .filter { it.duration in 1..65 || it.url.contains("/shorts/") }
+                        .map { item ->
+                            val base = item.toVideoItem()
+                            val cleanUrl = if (base.url.contains("watch?v=")) {
+                                val id = base.url.substringAfter("v=").substringBefore("&")
+                                "https://www.youtube.com/shorts/$id"
+                            } else {
+                                base.url
+                            }
+                            base.copy(url = cleanUrl, duration = "SHORT")
                         }
-                    }
-                collected.addAll(found)
+                    collected.addAll(found)
+                }
             }
 
             collected
+                .filter { it.url.isNotBlank() }
                 .distinctBy { it.url }
                 .filterNot { it.url in existingUrls }
         }
@@ -534,7 +535,6 @@ object NewPipeRepository {
                     )
                 }
 
-                // Si hay cuenta de Google iniciada, fusionar las suscripciones reales de YouTube
                 val remoteSubs = if (YouTubeAccountService.isAccountActive(context)) {
                     YouTubeAccountService.fetchAccountSubscriptions(context)
                 } else {
@@ -554,7 +554,7 @@ object NewPipeRepository {
             val subs = getSubscriptions(context).getOrDefault(emptyList())
             if (subs.isEmpty()) return@withAutoRetry Pair(emptyList(), emptyList())
 
-            val batchSize = 6
+            val batchSize = 5
             val startIdx = (pageIndex * batchSize) % subs.size
             val batch = (0 until minOf(batchSize, subs.size)).map { offset ->
                 subs[(startIdx + offset) % subs.size]
@@ -571,7 +571,7 @@ object NewPipeRepository {
                             .filterIsInstance<StreamInfoItem>()
                             .map { it.toVideoItem() }
                             .filterNot { it.url in existingUrls }
-                            .take(6)
+                            .take(5)
                         feedVideos.addAll(items)
                     }
                 }
@@ -621,7 +621,6 @@ object NewPipeRepository {
                 true
             }
 
-            // Sincronizar también con la cuenta de Google si está activa
             if (YouTubeAccountService.isAccountActive(context)) {
                 YouTubeAccountService.subscribeChannelWithAccount(context, channelUrl, nowSubscribed)
             }
