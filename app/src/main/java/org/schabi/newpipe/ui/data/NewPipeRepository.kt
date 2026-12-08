@@ -183,6 +183,12 @@ object NewPipeRepository {
         }
 
     suspend fun loadPersonalizedFeedPage(
+        if (!AppPreferences.isPersonalizedFeedEnabled(context)) {
+    return@withAutoRetry loadTrending(resetPage = pageIndex == 0)
+        .getOrDefault(emptyList())
+        .filterNot { isShortVideo(it) || it.url in existingUrls }
+        .distinctBy { it.url }
+        }
         context: Context,
         pageIndex: Int,
         existingUrls: Set<String>
