@@ -289,7 +289,7 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).playlistDAO()
-                dao.listAll().blockingFirst(mutableListOf()).map { entity ->
+                dao.getAll().blockingFirst(mutableListOf()).map { entity ->
                     PlaylistItem(
                         id = entity.uid,
                         name = entity.name ?: "Lista sin nombre"
