@@ -1,13 +1,7 @@
 package org.schabi.newpipe.ui.screens
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -50,6 +46,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,18 +56,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.CompactVideoCard
 import org.schabi.newpipe.ui.components.DownloadBottomSheet
@@ -78,8 +72,8 @@ import org.schabi.newpipe.ui.components.EmbeddedPlayer
 import org.schabi.newpipe.ui.data.CommentItem
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
+import org.schabi.newpipe.ui.data.VideoItem
 import org.schabi.newpipe.ui.data.VideoQualityOption
-import kotlin.math.abs
 
 @Composable
 fun VideoDetailScreen(
@@ -95,6 +89,7 @@ fun VideoDetailScreen(
     onToggleFullscreen: () -> Unit,
     onMinimize: () -> Unit,
     onOpenVideo: (String) -> Unit,
+    onLongPressVideo: (VideoItem) -> Unit,
     onOpenChannel: (String) -> Unit,
     onPlayBackground: (StreamInfo) -> Unit,
     onPlayPopup: (StreamInfo) -> Unit,
@@ -102,24 +97,20 @@ fun VideoDetailScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val minimizeThresholdPx = with(density) { 130.dp.toPx() }
-    val dragOffsetY = remember { Animatable(0f) }
 
     var isSubscribed by remember(videoUrl, details?.channelUrl) { mutableStateOf(false) }
     var showDownloadSheet by remember(videoUrl) { mutableStateOf(false) }
 
     var comments by remember(videoUrl) { mutableStateOf<List<CommentItem>>(emptyList()) }
+    var nextCommentsPage by remember(videoUrl) { mutableStateOf<Page?>(null) }
     var isLoadingComments by remember(videoUrl) { mutableStateOf(false) }
+    var isLoadingMoreComments by remember(videoUrl) { mutableStateOf(false) }
     var commentsError by remember(videoUrl) { mutableStateOf<String?>(null) }
     var commentsLoadedOnce by remember(videoUrl) { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(pageCount = { 3 })
+    val commentsListState = rememberLazyListState()
     val pagerTabs = listOf("Relacionados", "Comentarios", "Descripción")
-
-    LaunchedEffect(videoUrl) {
-        dragOffsetY.snapTo(0f)
-    }
 
     LaunchedEffect(details?.channelUrl) {
         val chUrl = details?.channelUrl
@@ -128,14 +119,15 @@ fun VideoDetailScreen(
         }
     }
 
-    fun fetchComments() {
+    fun fetchInitialComments() {
         val targetUrl = details?.url ?: videoUrl
         scope.launch {
             isLoadingComments = true
             commentsError = null
             NewPipeRepository.loadComments(targetUrl)
-                .onSuccess {
-                    comments = it
+                .onSuccess { pageResult ->
+                    comments = pageResult.comments
+                    nextCommentsPage = pageResult.nextPage
                     commentsLoadedOnce = true
                 }
                 .onFailure {
@@ -145,9 +137,38 @@ fun VideoDetailScreen(
         }
     }
 
+    fun fetchNextCommentsPage() {
+        val page = nextCommentsPage ?: return
+        if (isLoadingMoreComments || isLoadingComments) return
+        val targetUrl = details?.url ?: videoUrl
+        scope.launch {
+            isLoadingMoreComments = true
+            NewPipeRepository.loadMoreComments(targetUrl, page)
+                .onSuccess { pageResult ->
+                    comments = (comments + pageResult.comments).distinctBy { it.id }
+                    nextCommentsPage = pageResult.nextPage
+                }
+            isLoadingMoreComments = false
+        }
+    }
+
     LaunchedEffect(pagerState.currentPage, details?.url) {
         if (pagerState.currentPage == 1 && !commentsLoadedOnce && !isLoadingComments) {
-            fetchComments()
+            fetchInitialComments()
+        }
+    }
+
+    val shouldLoadMoreComments by remember {
+        derivedStateOf {
+            val total = commentsListState.layoutInfo.totalItemsCount
+            val lastVisible = commentsListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total > 0 && lastVisible >= total - 4
+        }
+    }
+
+    LaunchedEffect(shouldLoadMoreComments, nextCommentsPage) {
+        if (shouldLoadMoreComments && nextCommentsPage != null) {
+            fetchNextCommentsPage()
         }
     }
 
@@ -165,131 +186,82 @@ fun VideoDetailScreen(
         return
     }
 
-    val swipeDownModifier = Modifier.pointerInput(minimizeThresholdPx) {
-        val touchSlop = viewConfiguration.touchSlop
-        awaitEachGesture {
-            val down = awaitFirstDown(
-                requireUnconsumed = false,
-                pass = PointerEventPass.Initial
-            )
-            var totalDx = 0f
-            var totalDy = 0f
-            var isVerticalMinimizeDrag = false
-            var prevPosition = down.position
-
-            while (true) {
-                val event = awaitPointerEvent(pass = PointerEventPass.Initial)
-                val change = event.changes.firstOrNull { it.id == down.id }
-                    ?: event.changes.firstOrNull()
-                    ?: break
-
-                if (!change.pressed) {
-                    if (isVerticalMinimizeDrag) {
-                        change.consume()
-                        val currentOffset = dragOffsetY.value
-                        scope.launch {
-                            if (currentOffset >= minimizeThresholdPx) {
-                                dragOffsetY.animateTo(
-                                    targetValue = minimizeThresholdPx * 2.2f,
-                                    animationSpec = tween(durationMillis = 150)
-                                )
-                                dragOffsetY.snapTo(0f)
-                                onMinimize()
-                            } else {
-                                dragOffsetY.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMedium
-                                    )
-                                )
-                            }
-                        }
-                    }
-                    break
-                }
-
-                val delta = change.position - prevPosition
-                prevPosition = change.position
-                totalDx += delta.x
-                totalDy += delta.y
-
-                if (!isVerticalMinimizeDrag) {
-                    if (totalDy > touchSlop && abs(totalDy) > abs(totalDx) * 1.35f) {
-                        isVerticalMinimizeDrag = true
-                    } else if (abs(totalDx) > touchSlop && abs(totalDx) > abs(totalDy)) {
-                        break
-                    }
-                }
-
-                if (isVerticalMinimizeDrag) {
-                    change.consume()
-                    val nextOffset = (dragOffsetY.value + delta.y).coerceAtLeast(0f)
-                    scope.launch {
-                        dragOffsetY.snapTo(nextOffset)
-                    }
-                }
-            }
-        }
-    }
-
-    val dragProgress = (dragOffsetY.value / (minimizeThresholdPx * 2f)).coerceIn(0f, 1f)
-
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer {
-                translationY = dragOffsetY.value
-                val scale = 1f - (dragProgress * 0.08f)
-                scaleX = scale
-                scaleY = scale
-                alpha = 1f - (dragProgress * 0.25f)
-            }
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
     ) {
-        // Zona superior deslizable hacia abajo para minimizar al minireproductor
-        Column(modifier = Modifier.fillMaxWidth().then(swipeDownModifier)) {
-            if (details != null && selectedQuality != null) {
-                EmbeddedPlayer(
-                    exoPlayer = exoPlayer,
-                    qualities = details.qualities,
-                    selectedQuality = selectedQuality,
-                    onSelectQuality = onSelectQuality,
-                    isFullscreen = false,
-                    onToggleFullscreen = onToggleFullscreen,
-                    onMinimize = onMinimize,
+        if (details != null && selectedQuality != null) {
+            EmbeddedPlayer(
+                exoPlayer = exoPlayer,
+                qualities = details.qualities,
+                selectedQuality = selectedQuality,
+                onSelectQuality = onSelectQuality,
+                isFullscreen = false,
+                onToggleFullscreen = onToggleFullscreen,
+                onMinimize = onMinimize,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .background(Color.Black)
+            ) {
+                IconButton(
+                    onClick = onMinimize,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .background(Color.Black)
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
                 ) {
-                    IconButton(
-                        onClick = onMinimize,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Minimizar",
-                            tint = Color.White
-                        )
-                    }
-                    if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.align(Alignment.Center),
-                            color = Color.White
-                        )
+                    Icon(
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Minimizar",
+                        tint = Color.White
+                    )
+                }
+                if (isLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.align(Alignment.Center),
+                        color = Color.White
+                    )
+                }
+            }
+        }
+
+        when {
+            isLoading -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            }
+            errorMessage != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(onClick = onRetry) {
+                        Text("Reintentar")
                     }
                 }
             }
-
-            if (details != null) {
+            details != null -> {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -437,38 +409,7 @@ fun VideoDetailScreen(
                         }
                     }
                 }
-            }
-        }
 
-        when {
-            isLoading -> {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
-            }
-            errorMessage != null -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = errorMessage,
-                        color = MaterialTheme.colorScheme.error,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Button(onClick = onRetry) {
-                        Text("Reintentar")
-                    }
-                }
-            }
-            details != null -> {
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier
@@ -494,7 +435,8 @@ fun VideoDetailScreen(
                                             video = related,
                                             onClick = {
                                                 if (related.url.isNotBlank()) onOpenVideo(related.url)
-                                            }
+                                            },
+                                            onLongClick = { onLongPressVideo(related) }
                                         )
                                     }
                                 }
@@ -526,7 +468,7 @@ fun VideoDetailScreen(
                                             textAlign = TextAlign.Center
                                         )
                                         Spacer(modifier = Modifier.height(12.dp))
-                                        FilledTonalButton(onClick = { fetchComments() }) {
+                                        FilledTonalButton(onClick = { fetchInitialComments() }) {
                                             Text("Reintentar")
                                         }
                                     }
@@ -544,11 +486,12 @@ fun VideoDetailScreen(
                                 }
                                 else -> {
                                     LazyColumn(
+                                        state = commentsListState,
                                         contentPadding = PaddingValues(16.dp),
                                         verticalArrangement = Arrangement.spacedBy(14.dp),
                                         modifier = Modifier.fillMaxSize()
                                     ) {
-                                        items(comments) { comment ->
+                                        items(comments, key = { it.id }) { comment ->
                                             Row(verticalAlignment = Alignment.Top) {
                                                 Box(
                                                     contentAlignment = Alignment.Center,
@@ -600,6 +543,19 @@ fun VideoDetailScreen(
                                                             )
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+
+                                        if (isLoadingMoreComments) {
+                                            item {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(vertical = 12.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    CircularProgressIndicator(modifier = Modifier.size(26.dp))
                                                 }
                                             }
                                         }
