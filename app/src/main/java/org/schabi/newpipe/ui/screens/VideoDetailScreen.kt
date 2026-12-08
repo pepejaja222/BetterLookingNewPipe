@@ -18,27 +18,29 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Comment
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,90 +55,109 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.CompactVideoCard
+import org.schabi.newpipe.ui.components.DownloadBottomSheet
 import org.schabi.newpipe.ui.components.EmbeddedPlayer
 import org.schabi.newpipe.ui.data.CommentItem
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoQualityOption
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideoDetailScreen(
+    exoPlayer: ExoPlayer,
     videoUrl: String,
-    preferredQuality: String,
+    details: VideoDetails?,
+    selectedQuality: VideoQualityOption?,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onRetry: () -> Unit,
+    onSelectQuality: (VideoQualityOption) -> Unit,
     isFullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
-    onBack: () -> Unit,
+    onMinimize: () -> Unit,
     onOpenVideo: (String) -> Unit,
     onOpenChannel: (String) -> Unit,
     onPlayBackground: (StreamInfo) -> Unit,
     onPlayPopup: (StreamInfo) -> Unit,
-    onDownload: (StreamInfo) -> Unit,
     onShare: (String, String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var details by remember(videoUrl) { mutableStateOf<VideoDetails?>(null) }
-    var selectedQuality by remember(videoUrl) { mutableStateOf<VideoQualityOption?>(null) }
-    var isLoading by remember(videoUrl) { mutableStateOf(true) }
-    var errorMessage by remember(videoUrl) { mutableStateOf<String?>(null) }
-    var isSubscribed by remember(videoUrl) { mutableStateOf(false) }
-    var showDescription by remember(videoUrl) { mutableStateOf(false) }
-    var showCommentsSheet by remember(videoUrl) { mutableStateOf(false) }
+    var isSubscribed by remember(videoUrl, details?.channelUrl) { mutableStateOf(false) }
+    var showDownloadSheet by remember(videoUrl) { mutableStateOf(false) }
+
     var comments by remember(videoUrl) { mutableStateOf<List<CommentItem>>(emptyList()) }
     var isLoadingComments by remember(videoUrl) { mutableStateOf(false) }
+    var commentsError by remember(videoUrl) { mutableStateOf<String?>(null) }
+    var commentsLoadedOnce by remember(videoUrl) { mutableStateOf(false) }
 
-    fun loadDetails() {
-        scope.launch {
-            isLoading = true
-            errorMessage = null
-            NewPipeRepository.loadVideoDetails(videoUrl)
-                .onSuccess { info ->
-                    details = info
-                    selectedQuality = info.qualities.firstOrNull {
-                        it.label.contains(preferredQuality, ignoreCase = true)
-                    } ?: info.qualities.firstOrNull()
-                    isSubscribed = NewPipeRepository.isSubscribed(context, info.channelUrl)
-                }
-                .onFailure {
-                    errorMessage = it.localizedMessage ?: "No se pudo cargar el video"
-                }
-            isLoading = false
+    val pagerState = rememberPagerState(pageCount = { 3 })
+    val pagerTabs = listOf("Relacionados", "Comentarios", "Descripción")
+
+    LaunchedEffect(details?.channelUrl) {
+        val chUrl = details?.channelUrl
+        if (!chUrl.isNullOrBlank()) {
+            isSubscribed = NewPipeRepository.isSubscribed(context, chUrl)
         }
     }
 
-    LaunchedEffect(videoUrl) { loadDetails() }
+    fun fetchComments() {
+        val targetUrl = details?.url ?: videoUrl
+        scope.launch {
+            isLoadingComments = true
+            commentsError = null
+            NewPipeRepository.loadComments(targetUrl)
+                .onSuccess {
+                    comments = it
+                    commentsLoadedOnce = true
+                }
+                .onFailure {
+                    commentsError = "No se pudieron cargar los comentarios o están desactivados en este video."
+                }
+            isLoadingComments = false
+        }
+    }
+
+    LaunchedEffect(pagerState.currentPage, details?.url) {
+        if (pagerState.currentPage == 1 && !commentsLoadedOnce && !isLoadingComments) {
+            fetchComments()
+        }
+    }
 
     if (isFullscreen) {
         EmbeddedPlayer(
+            exoPlayer = exoPlayer,
             qualities = details?.qualities.orEmpty(),
             selectedQuality = selectedQuality,
-            onSelectQuality = { selectedQuality = it },
+            onSelectQuality = onSelectQuality,
             isFullscreen = true,
             onToggleFullscreen = onToggleFullscreen,
-            onBack = onBack,
+            onMinimize = onMinimize,
             modifier = Modifier.fillMaxSize()
         )
         return
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Reproductor embebido 16:9 en la zona superior
+        // Reproductor 16:9 arriba
         if (details != null && selectedQuality != null) {
             EmbeddedPlayer(
-                qualities = details!!.qualities,
+                exoPlayer = exoPlayer,
+                qualities = details.qualities,
                 selectedQuality = selectedQuality,
-                onSelectQuality = { selectedQuality = it },
+                onSelectQuality = onSelectQuality,
                 isFullscreen = false,
                 onToggleFullscreen = onToggleFullscreen,
-                onBack = onBack,
+                onMinimize = onMinimize,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
@@ -149,14 +170,14 @@ fun VideoDetailScreen(
                     .background(Color.Black)
             ) {
                 IconButton(
-                    onClick = onBack,
+                    onClick = onMinimize,
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(8.dp)
                 ) {
                     Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Atrás",
+                        Icons.Default.KeyboardArrowDown,
+                        contentDescription = "Minimizar",
                         tint = Color.White
                     )
                 }
@@ -187,226 +208,345 @@ fun VideoDetailScreen(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     Text(
-                        text = errorMessage ?: "Error",
-                        color = MaterialTheme.colorScheme.error
+                        text = errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    Button(onClick = { loadDetails() }) {
+                    Button(onClick = onRetry) {
                         Text("Reintentar")
                     }
                 }
             }
             details != null -> {
-                val info = details!!
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    // Título y estadísticas
-                    item {
-                        Column(
+                // Cabecera fija: Título, Canal + Suscribir y Chips de acción
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 10.dp)
+                ) {
+                    Text(
+                        text = details.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 16.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = details.channelUrl.isNotBlank()) {
+                                onMinimize()
+                                onOpenChannel(details.channelUrl)
+                            }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primaryContainer)
                         ) {
+                            if (details.channelAvatarUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = details.channelAvatarUrl,
+                                    contentDescription = details.channelName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Text(
+                                    text = details.channelName.firstOrNull()?.uppercase() ?: "C",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = info.title,
-                                style = MaterialTheme.typography.titleLarge
+                                text = details.channelName,
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            val metaParts = listOfNotNull(
-                                info.viewsText.takeIf { it.isNotBlank() },
-                                info.uploadDate.takeIf { it.isNotBlank() },
-                                info.likesText.takeIf { it.isNotBlank() }?.let { "$it me gusta" }
+                            if (details.viewsText.isNotBlank()) {
+                                Text(
+                                    text = details.viewsText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (isSubscribed) {
+                            FilledTonalButton(onClick = {
+                                scope.launch {
+                                    NewPipeRepository.toggleSubscription(
+                                        context,
+                                        details.channelName,
+                                        details.channelUrl,
+                                        details.channelAvatarUrl
+                                    ).onSuccess { isSubscribed = it }
+                                }
+                            }) {
+                                Text("Suscrito")
+                            }
+                        } else {
+                            Button(onClick = {
+                                scope.launch {
+                                    NewPipeRepository.toggleSubscription(
+                                        context,
+                                        details.channelName,
+                                        details.channelUrl,
+                                        details.channelAvatarUrl
+                                    ).onSuccess { isSubscribed = it }
+                                }
+                            }) {
+                                Text("Suscribirse")
+                            }
+                        }
+                    }
+
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        item {
+                            AssistChip(
+                                onClick = { onPlayBackground(details.rawStreamInfo) },
+                                label = { Text("2.º plano") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Headphones, contentDescription = null)
+                                }
                             )
-                            Text(
-                                text = metaParts.joinToString(" • "),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        item {
+                            AssistChip(
+                                onClick = { onPlayPopup(details.rawStreamInfo) },
+                                label = { Text("Ventana") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.PictureInPictureAlt, contentDescription = null)
+                                }
+                            )
+                        }
+                        item {
+                            AssistChip(
+                                onClick = { showDownloadSheet = true },
+                                label = { Text("Descargar") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Download, contentDescription = null)
+                                }
+                            )
+                        }
+                        item {
+                            AssistChip(
+                                onClick = { onShare(details.title, details.url) },
+                                label = { Text("Compartir") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Share, contentDescription = null)
+                                }
                             )
                         }
                     }
 
-                    // Fila de canal + botón real de Suscribirse
-                    item {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(enabled = info.channelUrl.isNotBlank()) {
-                                    onOpenChannel(info.channelUrl)
-                                }
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primaryContainer)
-                            ) {
-                                if (info.channelAvatarUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = info.channelAvatarUrl,
-                                        contentDescription = info.channelName,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Text(
-                                        text = info.channelName.firstOrNull()?.uppercase() ?: "C",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                            }
-
-                            Spacer(modifier = Modifier.width(12.dp))
-
-                            Text(
-                                text = info.channelName,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                    // Pestañas deslizables: Relacionados | Comentarios | Descripción
+                    TabRow(selectedTabIndex = pagerState.currentPage) {
+                        pagerTabs.forEachIndexed { index, title ->
+                            Tab(
+                                selected = pagerState.currentPage == index,
+                                onClick = {
+                                    scope.launch { pagerState.animateScrollToPage(index) }
+                                },
+                                text = { Text(title) }
                             )
+                        }
+                    }
+                }
 
-                            Spacer(modifier = Modifier.width(8.dp))
-
-                            if (isSubscribed) {
-                                FilledTonalButton(onClick = {
-                                    scope.launch {
-                                        NewPipeRepository.toggleSubscription(
-                                            context,
-                                            info.channelName,
-                                            info.channelUrl,
-                                            info.channelAvatarUrl
-                                        ).onSuccess { isSubscribed = it }
-                                    }
-                                }) {
-                                    Text("Suscrito")
+                // Contenido deslizable horizontalmente
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) { page ->
+                    when (page) {
+                        // Pestaña 0: Videos relacionados
+                        0 -> {
+                            if (details.relatedVideos.isEmpty()) {
+                                Box(
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "No hay videos relacionados",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             } else {
-                                Button(onClick = {
-                                    scope.launch {
-                                        NewPipeRepository.toggleSubscription(
-                                            context,
-                                            info.channelName,
-                                            info.channelUrl,
-                                            info.channelAvatarUrl
-                                        ).onSuccess { isSubscribed = it }
+                                LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                    items(details.relatedVideos) { related ->
+                                        CompactVideoCard(
+                                            video = related,
+                                            onClick = {
+                                                if (related.url.isNotBlank()) onOpenVideo(related.url)
+                                            }
+                                        )
                                     }
-                                }) {
-                                    Text("Suscribirse")
                                 }
                             }
                         }
-                    }
 
-                    // Acciones de NewPipe (Segundo plano, Popup, Descarga, Compartir, Comentarios)
-                    item {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            item {
-                                AssistChip(
-                                    onClick = { onPlayBackground(info.rawStreamInfo) },
-                                    label = { Text("2.º plano") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Headphones, contentDescription = null)
+                        // Pestaña 1: Comentarios
+                        1 -> {
+                            when {
+                                isLoadingComments -> {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator()
                                     }
-                                )
-                            }
-                            item {
-                                AssistChip(
-                                    onClick = { onPlayPopup(info.rawStreamInfo) },
-                                    label = { Text("Ventana") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.PictureInPictureAlt, contentDescription = null)
+                                }
+                                commentsError != null -> {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(24.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = commentsError ?: "",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = TextAlign.Center
+                                        )
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        FilledTonalButton(onClick = { fetchComments() }) {
+                                            Text("Reintentar")
+                                        }
                                     }
-                                )
-                            }
-                            item {
-                                AssistChip(
-                                    onClick = { onDownload(info.rawStreamInfo) },
-                                    label = { Text("Descargar") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Download, contentDescription = null)
+                                }
+                                comments.isEmpty() -> {
+                                    Box(
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "No hay comentarios en este video",
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
                                     }
-                                )
-                            }
-                            item {
-                                AssistChip(
-                                    onClick = { onShare(info.title, info.url) },
-                                    label = { Text("Compartir") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Share, contentDescription = null)
-                                    }
-                                )
-                            }
-                            item {
-                                AssistChip(
-                                    onClick = {
-                                        showCommentsSheet = true
-                                        if (comments.isEmpty()) {
-                                            scope.launch {
-                                                isLoadingComments = true
-                                                comments = NewPipeRepository.loadComments(info.url)
-                                                    .getOrDefault(emptyList())
-                                                isLoadingComments = false
+                                }
+                                else -> {
+                                    LazyColumn(
+                                        contentPadding = PaddingValues(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                                        modifier = Modifier.fillMaxSize()
+                                    ) {
+                                        items(comments) { comment ->
+                                            Row(verticalAlignment = Alignment.Top) {
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .size(34.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.secondaryContainer)
+                                                ) {
+                                                    if (comment.avatarUrl.isNotBlank()) {
+                                                        AsyncImage(
+                                                            model = comment.avatarUrl,
+                                                            contentDescription = comment.author,
+                                                            contentScale = ContentScale.Crop,
+                                                            modifier = Modifier.fillMaxSize()
+                                                        )
+                                                    } else {
+                                                        Text(
+                                                            text = comment.author.firstOrNull()?.uppercase() ?: "U",
+                                                            style = MaterialTheme.typography.labelMedium
+                                                        )
+                                                    }
+                                                }
+                                                Spacer(modifier = Modifier.width(12.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = "${comment.author} • ${comment.dateText}",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    Spacer(modifier = Modifier.height(2.dp))
+                                                    Text(
+                                                        text = comment.text,
+                                                        style = MaterialTheme.typography.bodyMedium
+                                                    )
+                                                    if (comment.likesText.isNotBlank()) {
+                                                        Spacer(modifier = Modifier.height(4.dp))
+                                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                                            Icon(
+                                                                Icons.Default.ThumbUp,
+                                                                contentDescription = null,
+                                                                modifier = Modifier.size(14.dp),
+                                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                            Spacer(modifier = Modifier.width(4.dp))
+                                                            Text(
+                                                                text = comment.likesText,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                            )
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                    },
-                                    label = { Text("Comentarios") },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Comment, contentDescription = null)
                                     }
-                                )
-                            }
-                        }
-                    }
-
-                    // Descripción desplegable
-                    if (info.description.isNotBlank()) {
-                        item {
-                            Surface(
-                                tonalElevation = 2.dp,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 6.dp)
-                                    .clickable { showDescription = !showDescription }
-                            ) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = if (showDescription) "Descripción (toca para ocultar)" else "Descripción (toca para leer más)",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = info.description,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = if (showDescription) Int.MAX_VALUE else 3,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
                                 }
                             }
                         }
-                    }
 
-                    // Videos relacionados
-                    if (info.relatedVideos.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = "A continuación",
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                            )
-                        }
-                        items(info.relatedVideos) { related ->
-                            CompactVideoCard(
-                                video = related,
-                                onClick = { if (related.url.isNotBlank()) onOpenVideo(related.url) }
-                            )
+                        // Pestaña 2: Descripción y detalles
+                        else -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(16.dp)
+                            ) {
+                                Surface(
+                                    tonalElevation = 2.dp,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        val stats = listOfNotNull(
+                                            details.viewsText.takeIf { it.isNotBlank() },
+                                            details.uploadDate.takeIf { it.isNotBlank() },
+                                            details.likesText.takeIf { it.isNotBlank() }?.let { "$it me gusta" }
+                                        ).joinToString(" • ")
+
+                                        if (stats.isNotBlank()) {
+                                            Text(
+                                                text = stats,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                        }
+
+                                        Text(
+                                            text = details.description.ifBlank { "Sin descripción disponible." },
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -414,99 +554,11 @@ fun VideoDetailScreen(
         }
     }
 
-    // Hoja inferior de comentarios Material 3
-    if (showCommentsSheet) {
-        ModalBottomSheet(onDismissRequest = { showCommentsSheet = false }) {
-            Text(
-                text = "Comentarios",
-                style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp)
-            )
-            HorizontalDivider()
-            if (isLoadingComments) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
-            } else if (comments.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(180.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "No hay comentarios disponibles",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            } else {
-                LazyColumn(
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.height(420.dp)
-                ) {
-                    items(comments) { comment ->
-                        Row(verticalAlignment = Alignment.Top) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.secondaryContainer)
-                            ) {
-                                if (comment.avatarUrl.isNotBlank()) {
-                                    AsyncImage(
-                                        model = comment.avatarUrl,
-                                        contentDescription = comment.author,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                } else {
-                                    Text(
-                                        text = comment.author.firstOrNull()?.uppercase() ?: "U",
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${comment.author} • ${comment.dateText}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(2.dp))
-                                Text(
-                                    text = comment.text,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
-                                if (comment.likesText.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            Icons.Default.ThumbUp,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(14.dp),
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = comment.likesText,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    if (showDownloadSheet && details != null) {
+        DownloadBottomSheet(
+            videoTitle = details.title,
+            options = details.downloadOptions,
+            onDismiss = { showDownloadSheet = false }
+        )
     }
 }
