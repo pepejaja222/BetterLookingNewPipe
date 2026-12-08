@@ -101,11 +101,18 @@ data class PlaylistItem(
 
 object NewPipeRepository {
 
-    private val streamInfoCache = LruCache<String, StreamInfo>(30)
+    private val streamInfoCache = LruCache<String, StreamInfo>(40)
+    @Volatile
+    private var trendingNextPage: Page? = null
+
+    fun clearCache() {
+        streamInfoCache.evictAll()
+        trendingNextPage = null
+    }
 
     private suspend fun <T> withAutoRetry(
-        attempts: Int = 3,
-        initialDelayMs: Long = 450L,
+        attempts: Int = 4,
+        initialDelayMs: Long = 350L,
         block: suspend () -> T
     ): Result<T> {
         var lastError: Throwable? = null
@@ -116,7 +123,7 @@ object NewPipeRepository {
             lastError = attemptResult.exceptionOrNull()
             if (idx < attempts - 1) {
                 delay(waitMs)
-                waitMs *= 2
+                waitMs = (waitMs * 1.8).toLong()
             }
         }
         return Result.failure(lastError ?: IllegalStateException("No se pudo conectar con YouTube"))
@@ -129,28 +136,37 @@ object NewPipeRepository {
         return info
     }
 
-    suspend fun loadTrending(): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
-        withAutoRetry {
-            val extractor = ServiceList.YouTube.kioskList.defaultKioskExtractor
-            extractor.fetchPage()
-            extractor.initialPage.items
-                .filterIsInstance<StreamInfoItem>()
-                .map { it.toVideoItem() }
+    suspend fun loadTrending(resetPage: Boolean = true): Result<List<VideoItem>> =
+        withContext(Dispatchers.IO) {
+            withAutoRetry {
+                val extractor = ServiceList.YouTube.kioskList.defaultKioskExtractor
+                if (resetPage || trendingNextPage == null) {
+                    extractor.fetchPage()
+                    val page = extractor.initialPage
+                    trendingNextPage = page.nextPage
+                    page.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
+                } else {
+                    val more = extractor.getPage(trendingNextPage)
+                    trendingNextPage = more.nextPage
+                    more.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
+                }
+            }
         }
-    }
 
     suspend fun loadPersonalizedFeedPage(
         context: Context,
         pageIndex: Int,
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
-        withAutoRetry(attempts = 2) {
+        withAutoRetry(attempts = 3) {
             val subs = getSubscriptions(context).getOrDefault(emptyList())
             val history = getHistory(context).getOrDefault(emptyList())
 
             if (subs.isEmpty() && history.isEmpty()) {
-                val trending = loadTrending().getOrThrow()
-                return@withAutoRetry trending.filterNot { it.url in existingUrls }
+                val trending = loadTrending(resetPage = pageIndex == 0).getOrThrow()
+                return@withAutoRetry trending
+                    .distinctBy { it.url }
+                    .filterNot { it.url in existingUrls }
             }
 
             val subVideos = mutableListOf<VideoItem>()
@@ -181,7 +197,7 @@ object NewPipeRepository {
             val seedPool = if (pageIndex == 0) {
                 history.take(6).shuffled().take(3).map { it.url }
             } else {
-                val deeperHistory = history.drop(pageIndex * 3).take(4).map { it.url }
+                val deeperHistory = history.drop(pageIndex * 2).take(3).map { it.url }
                 val fromCurrentFeed = existingUrls.toList().shuffled().take(3)
                 (deeperHistory + fromCurrentFeed).distinct().take(4)
             }
@@ -214,12 +230,13 @@ object NewPipeRepository {
                 .distinctBy { it.url }
                 .filterNot { it.url in existingUrls }
 
-            if (freshItems.isNotEmpty()) {
+            if (freshItems.size >= 8) {
                 freshItems
-            } else if (pageIndex == 0) {
-                loadTrending().getOrThrow().filterNot { it.url in existingUrls }
             } else {
-                emptyList()
+                val extraTrending = loadTrending(resetPage = pageIndex == 0)
+                    .getOrDefault(emptyList())
+                    .filterNot { it.url in existingUrls }
+                (freshItems + extraTrending).distinctBy { it.url }
             }
         }
     }
@@ -235,7 +252,7 @@ object NewPipeRepository {
     }
 
     suspend fun getStreamInfo(videoUrl: String): Result<StreamInfo> = withContext(Dispatchers.IO) {
-        withAutoRetry(attempts = 2) {
+        withAutoRetry(attempts = 3) {
             fetchStreamInfoCached(videoUrl)
         }
     }
@@ -323,7 +340,7 @@ object NewPipeRepository {
     }
 
     suspend fun loadComments(videoUrl: String): Result<CommentsPageResult> = withContext(Dispatchers.IO) {
-        withAutoRetry(attempts = 2) {
+        withAutoRetry(attempts = 3) {
             val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, videoUrl)
             val items = commentsInfo.relatedItems
                 .filterIsInstance<CommentsInfoItem>()
@@ -337,7 +354,7 @@ object NewPipeRepository {
 
     suspend fun loadMoreComments(videoUrl: String, page: Page): Result<CommentsPageResult> =
         withContext(Dispatchers.IO) {
-            withAutoRetry(attempts = 2) {
+            withAutoRetry(attempts = 3) {
                 val more = CommentsInfo.getMoreItems(ServiceList.YouTube, videoUrl, page)
                 val items = more.items
                     .filterIsInstance<CommentsInfoItem>()
@@ -352,11 +369,27 @@ object NewPipeRepository {
     suspend fun markVideoAsWatched(context: Context, videoUrl: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val info = fetchStreamInfoCached(videoUrl)
-                HistoryRecordManager(context).onViewed(info).blockingGet()
+                if (AppPreferences.getBoolean(context, "enable_watch_history_key", true)) {
+                    val info = fetchStreamInfoCached(videoUrl)
+                    HistoryRecordManager(context).onViewed(info).blockingGet()
+                }
                 Unit
             }
         }
+
+    suspend fun clearWatchHistory(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            NewPipeDatabase.getInstance(context).streamHistoryDAO().deleteAll()
+            Unit
+        }
+    }
+
+    suspend fun clearSearchHistory(context: Context): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            NewPipeDatabase.getInstance(context).searchHistoryDAO().deleteAll()
+            Unit
+        }
+    }
 
     suspend fun addVideoToPlaylist(
         context: Context,
@@ -429,7 +462,7 @@ object NewPipeRepository {
         pageIndex: Int,
         existingUrls: Set<String>
     ): Result<Pair<List<SubscriptionItem>, List<VideoItem>>> = withContext(Dispatchers.IO) {
-        withAutoRetry(attempts = 2) {
+        withAutoRetry(attempts = 3) {
             val subs = getSubscriptions(context).getOrDefault(emptyList())
             if (subs.isEmpty()) return@withAutoRetry Pair(emptyList(), emptyList())
 
@@ -450,7 +483,7 @@ object NewPipeRepository {
                             .filterIsInstance<StreamInfoItem>()
                             .map { it.toVideoItem() }
                             .filterNot { it.url in existingUrls }
-                            .take(5)
+                            .take(6)
                         feedVideos.addAll(items)
                     }
                 }
