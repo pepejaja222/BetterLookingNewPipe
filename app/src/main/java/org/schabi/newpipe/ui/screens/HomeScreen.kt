@@ -54,7 +54,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.ui.components.VideoCard
 import org.schabi.newpipe.ui.data.AppPreferences
-import org.schabi.newpipe.ui.data.FeedRefreshInterval
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoItem
 
@@ -99,7 +98,7 @@ fun HomeScreen(
             NewPipeRepository.loadPersonalizedFeedPage(
                 context = context,
                 pageIndex = 0,
-                excludeUrls = emptySet()
+                existingUrls = emptySet()
             ).onSuccess { newList ->
                 if (newList.isNotEmpty()) {
                     feedState.videos = newList
@@ -127,7 +126,7 @@ fun HomeScreen(
             NewPipeRepository.loadPersonalizedFeedPage(
                 context = context,
                 pageIndex = feedState.pageIndex,
-                excludeUrls = existing
+                existingUrls = existing
             ).onSuccess { more ->
                 if (more.isEmpty()) {
                     feedState.hasMore = false
@@ -154,14 +153,12 @@ fun HomeScreen(
         }
     }
 
-    // Solo carga la primera vez si el feed está vacío; si vuelves desde otra pestaña, conserva el estado tal cual
     LaunchedEffect(Unit) {
         if (feedState.videos.isEmpty() && !feedState.isSearching) {
             loadInitialOrRefresh()
         }
     }
 
-    // Actualización automática silenciosa solo si ha pasado el intervalo configurado
     LaunchedEffect(feedState.isSearching, refreshInterval) {
         if (!feedState.isSearching && refreshInterval.intervalMillis > 0L) {
             while (true) {
@@ -178,7 +175,7 @@ fun HomeScreen(
         derivedStateOf {
             val total = feedState.listState.layoutInfo.totalItemsCount
             val lastVisible = feedState.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 4
+            total > 0 && lastVisible >= total - 5
         }
     }
 
@@ -352,7 +349,11 @@ fun HomeScreen(
                         state = feedState.listState,
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(feedState.videos, key = { it.url }) { video ->
+                        items(
+                            items = feedState.videos,
+                            key = { it.url },
+                            contentType = { "video_card" }
+                        ) { video ->
                             VideoCard(
                                 video = video,
                                 onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
