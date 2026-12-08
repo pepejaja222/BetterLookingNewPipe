@@ -2,6 +2,7 @@ package org.schabi.newpipe.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -31,6 +32,8 @@ sealed interface AppRoute {
     data class VideoDetail(val url: String) : AppRoute
     data class Channel(val url: String) : AppRoute
     data object Settings : AppRoute
+    data object Downloads : AppRoute
+    data class LocalPlayer(val title: String, val uri: String, val isAudio: Boolean) : AppRoute
 }
 
 @Composable
@@ -41,9 +44,7 @@ fun NewPipeApp(
     onPlayBackground: (StreamInfo) -> Unit,
     onPlayPopup: (StreamInfo) -> Unit,
     onDownload: (StreamInfo) -> Unit,
-    onShare: (String, String) -> Unit,
-    onOpenDownloads: () -> Unit,
-    onOpenAdvancedSettings: () -> Unit
+    onShare: (String, String) -> Unit
 ) {
     val context = LocalContext.current
     var themeMode by remember { mutableStateOf(AppPreferences.getThemeMode(context)) }
@@ -106,7 +107,7 @@ fun NewPipeApp(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(if (isFullscreen) androidx.compose.foundation.layout.PaddingValues() else innerPadding)
+                    .padding(if (isFullscreen) PaddingValues() else innerPadding)
             ) {
                 when (currentRoute) {
                     is AppRoute.MainTabs -> {
@@ -123,7 +124,7 @@ fun NewPipeApp(
                             )
                             else -> LibraryScreen(
                                 onOpenVideo = { navigate(AppRoute.VideoDetail(it)) },
-                                onOpenDownloads = onOpenDownloads,
+                                onOpenDownloads = { navigate(AppRoute.Downloads) },
                                 onOpenSettings = { navigate(AppRoute.Settings) }
                             )
                         }
@@ -167,8 +168,25 @@ fun NewPipeApp(
                                 preferredQuality = quality
                                 AppPreferences.setPreferredQuality(context, quality)
                             },
-                            onOpenDownloads = onOpenDownloads,
-                            onOpenAdvancedSettings = onOpenAdvancedSettings,
+                            onOpenDownloads = { navigate(AppRoute.Downloads) },
+                            onBack = { popBack() }
+                        )
+                    }
+                    is AppRoute.Downloads -> {
+                        DownloadsScreen(
+                            onBack = { popBack() },
+                            onPlayLocalMedia = { title, uri, isAudio ->
+                                navigate(AppRoute.LocalPlayer(title, uri, isAudio))
+                            }
+                        )
+                    }
+                    is AppRoute.LocalPlayer -> {
+                        LocalPlayerScreen(
+                            title = currentRoute.title,
+                            uri = currentRoute.uri,
+                            isAudio = currentRoute.isAudio,
+                            isFullscreen = isFullscreen,
+                            onToggleFullscreen = { onSetFullscreen(!isFullscreen) },
                             onBack = { popBack() }
                         )
                     }
