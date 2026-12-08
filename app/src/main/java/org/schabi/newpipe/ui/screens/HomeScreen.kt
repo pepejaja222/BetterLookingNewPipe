@@ -1,38 +1,56 @@
 package org.schabi.newpipe.ui.screens
 
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.NorthWest
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -43,13 +61,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.ui.components.VideoCard
@@ -68,7 +92,7 @@ class PersistentFeedState {
     var isSearching by mutableStateOf(false)
     var searchQuery by mutableStateOf("")
     var lastLoadedAtMs by mutableStateOf(0L)
-    val listState = LazyListState()
+    val gridState = LazyGridState()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -84,6 +108,20 @@ fun HomeScreen(
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
     val refreshInterval = remember { AppPreferences.getFeedRefreshInterval(context) }
+
+    // Escucha cambios en Ajustes para actualizar las columnas del feed al instante
+    var feedColumns by remember { mutableIntStateOf(AppPreferences.getFeedGridColumns(context)) }
+    DisposableEffect(context) {
+        val prefs = context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            feedColumns = AppPreferences.getFeedGridColumns(context)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    var showSuggestions by remember { mutableStateOf(false) }
+    var searchSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
     fun loadInitialOrRefresh(fromPull: Boolean = false, silent: Boolean = false) {
         if (feedState.isInitialLoading || feedState.isRefreshing) return
@@ -147,6 +185,8 @@ fun HomeScreen(
     fun runSearch(query: String) {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return
+        showSuggestions = false
+        searchSuggestions = emptyList()
         focusManager.clearFocus()
         scope.launch {
             try {
@@ -161,6 +201,21 @@ fun HomeScreen(
         }
     }
 
+    // Sugerencias instantáneas conforme escribes (con debounce de 160 ms)
+    LaunchedEffect(feedState.searchQuery, feedState.isSearching, showSuggestions) {
+        if (!feedState.isSearching || !showSuggestions) {
+            searchSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        val clean = feedState.searchQuery.trim()
+        if (clean.length < 2) {
+            searchSuggestions = emptyList()
+            return@LaunchedEffect
+        }
+        delay(160L)
+        searchSuggestions = NewPipeRepository.getSearchSuggestions(clean)
+    }
+
     LaunchedEffect(Unit) {
         if (feedState.videos.isEmpty() && !feedState.isSearching) {
             loadInitialOrRefresh()
@@ -172,7 +227,7 @@ fun HomeScreen(
             while (true) {
                 delay(refreshInterval.intervalMillis)
                 val elapsed = System.currentTimeMillis() - feedState.lastLoadedAtMs
-                if (elapsed >= refreshInterval.intervalMillis && feedState.listState.firstVisibleItemIndex == 0) {
+                if (elapsed >= refreshInterval.intervalMillis && feedState.gridState.firstVisibleItemIndex == 0) {
                     loadInitialOrRefresh(silent = true)
                 }
             }
@@ -181,8 +236,8 @@ fun HomeScreen(
 
     val shouldLoadMore by remember {
         derivedStateOf {
-            val total = feedState.listState.layoutInfo.totalItemsCount
-            val lastVisible = feedState.listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val total = feedState.gridState.layoutInfo.totalItemsCount
+            val lastVisible = feedState.gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             total > 0 && lastVisible >= total - 5
         }
     }
@@ -195,6 +250,7 @@ fun HomeScreen(
 
     LaunchedEffect(feedState.isSearching) {
         if (feedState.isSearching) {
+            showSuggestions = true
             runCatching { focusRequester.requestFocus() }
         }
     }
@@ -215,6 +271,8 @@ fun HomeScreen(
                 ) {
                     IconButton(onClick = {
                         focusManager.clearFocus()
+                        showSuggestions = false
+                        searchSuggestions = emptyList()
                         feedState.isSearching = false
                         feedState.searchQuery = ""
                         feedState.videos = emptyList()
@@ -247,7 +305,10 @@ fun HomeScreen(
                                 }
                                 BasicTextField(
                                     value = feedState.searchQuery,
-                                    onValueChange = { feedState.searchQuery = it },
+                                    onValueChange = {
+                                        feedState.searchQuery = it
+                                        showSuggestions = true
+                                    },
                                     singleLine = true,
                                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                                         color = MaterialTheme.colorScheme.onSurface
@@ -264,7 +325,11 @@ fun HomeScreen(
                             }
 
                             if (feedState.searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { feedState.searchQuery = "" }) {
+                                IconButton(onClick = {
+                                    feedState.searchQuery = ""
+                                    showSuggestions = true
+                                    searchSuggestions = emptyList()
+                                }) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
                                         contentDescription = "Limpiar texto"
@@ -295,100 +360,258 @@ fun HomeScreen(
             )
         }
 
-        PullToRefreshBox(
-            isRefreshing = feedState.isRefreshing,
-            onRefresh = {
-                if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
-                    runSearch(feedState.searchQuery)
-                } else {
-                    loadInitialOrRefresh(fromPull = true)
-                }
-            },
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            when {
-                feedState.isInitialLoading && feedState.videos.isEmpty() -> {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
-                    }
-                }
-                feedState.errorMessage != null && feedState.videos.isEmpty() -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = feedState.errorMessage ?: "No se pudo cargar el contenido",
-                            color = MaterialTheme.colorScheme.error
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = {
-                            if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
-                                runSearch(feedState.searchQuery)
-                            } else {
-                                loadInitialOrRefresh()
+        if (feedState.isSearching && showSuggestions && searchSuggestions.isNotEmpty()) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                items(searchSuggestions, key = { it }) { suggestion ->
+                    ListItem(
+                        headlineContent = { Text(suggestion, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        leadingContent = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingContent = {
+                            IconButton(onClick = {
+                                feedState.searchQuery = suggestion
+                                showSuggestions = true
+                            }) {
+                                Icon(Icons.Default.NorthWest, contentDescription = "Completar búsqueda")
                             }
-                        }) {
-                            Text("Reintentar")
+                        },
+                        modifier = Modifier.clickable {
+                            feedState.searchQuery = suggestion
+                            runSearch(suggestion)
+                        }
+                    )
+                    HorizontalDivider()
+                }
+            }
+        } else {
+            PullToRefreshBox(
+                isRefreshing = feedState.isRefreshing,
+                onRefresh = {
+                    if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
+                        runSearch(feedState.searchQuery)
+                    } else {
+                        loadInitialOrRefresh(fromPull = true)
+                    }
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when {
+                    feedState.isInitialLoading && feedState.videos.isEmpty() -> {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
                         }
                     }
-                }
-                feedState.videos.isEmpty() -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(24.dp),
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "No se encontraron vídeos",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(onClick = { loadInitialOrRefresh() }) {
-                            Text("Recargar")
-                        }
-                    }
-                }
-                else -> {
-                    LazyColumn(
-                        state = feedState.listState,
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        items(
-                            items = feedState.videos,
-                            key = { it.url },
-                            contentType = { "video_card" }
-                        ) { video ->
-                            VideoCard(
-                                video = video,
-                                onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
-                                onLongClick = { onLongPressVideo(video) },
-                                onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
+                    feedState.errorMessage != null && feedState.videos.isEmpty() -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = feedState.errorMessage ?: "No se pudo cargar el contenido",
+                                color = MaterialTheme.colorScheme.error
                             )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(onClick = {
+                                if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
+                                    runSearch(feedState.searchQuery)
+                                } else {
+                                    loadInitialOrRefresh()
+                                }
+                            }) {
+                                Text("Reintentar")
+                            }
                         }
+                    }
+                    feedState.videos.isEmpty() -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "No se encontraron vídeos",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(onClick = { loadInitialOrRefresh() }) {
+                                Text("Recargar")
+                            }
+                        }
+                    }
+                    else -> {
+                        LazyVerticalGrid(
+                            columns = GridCells.Fixed(feedColumns),
+                            state = feedState.gridState,
+                            horizontalArrangement = Arrangement.spacedBy(if (feedColumns > 1) 10.dp else 0.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (feedColumns > 1) 12.dp else 0.dp),
+                            contentPadding = PaddingValues(
+                                horizontal = if (feedColumns > 1) 10.dp else 0.dp,
+                                vertical = if (feedColumns > 1) 8.dp else 0.dp
+                            ),
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            items(
+                                items = feedState.videos,
+                                key = { it.url },
+                                contentType = { if (feedColumns == 1) "video_card" else "compact_video_card" }
+                            ) { video ->
+                                if (feedColumns == 1) {
+                                    VideoCard(
+                                        video = video,
+                                        onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                                        onLongClick = { onLongPressVideo(video) },
+                                        onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
+                                    )
+                                } else {
+                                    CompactGridVideoCard(
+                                        video = video,
+                                        showAvatar = feedColumns == 2,
+                                        onClick = { if (video.url.isNotBlank()) onOpenVideo(video.url) },
+                                        onLongClick = { onLongPressVideo(video) },
+                                        onChannelClick = { url -> if (url.isNotBlank()) onOpenChannel(url) }
+                                    )
+                                }
+                            }
 
-                        if (feedState.isLoadingMore) {
-                            item {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 16.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                            if (feedState.isLoadingMore) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 16.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun CompactGridVideoCard(
+    video: VideoItem,
+    showAvatar: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onChannelClick: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black)
+        ) {
+            AsyncImage(
+                model = video.thumbnailUrl,
+                contentDescription = video.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            if (video.duration.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = Color.Black.copy(alpha = 0.78f),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(5.dp)
+                ) {
+                    Text(
+                        text = video.duration,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        Row(
+            verticalAlignment = Alignment.Top,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp)
+        ) {
+            if (showAvatar) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .clickable(enabled = video.channelUrl.isNotBlank()) {
+                            onChannelClick(video.channelUrl)
+                        }
+                ) {
+                    if (video.channelAvatarUrl.isNotBlank()) {
+                        AsyncImage(
+                            model = video.channelAvatarUrl,
+                            contentDescription = video.channel,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Text(
+                            text = video.channel.firstOrNull()?.uppercase() ?: "C",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+            }
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = video.title,
+                    style = if (showAvatar) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                val meta = if (video.views.isNotBlank() && showAvatar) {
+                    "${video.channel} • ${video.views}"
+                } else {
+                    video.channel
+                }
+                Text(
+                    text = meta,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
