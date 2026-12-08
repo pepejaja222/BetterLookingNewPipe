@@ -15,6 +15,7 @@ plugins {
     alias(libs.plugins.sonarqube)
     alias(libs.plugins.about.libraries)
     alias(libs.plugins.androidx.room)
+    alias(libs.plugins.kotlin.compose)
     checkstyle
 }
 
