@@ -80,10 +80,11 @@ fun DownloadBottomSheet(
                 style = MaterialTheme.typography.titleLarge
             )
             Spacer(modifier = Modifier.height(12.dp))
-            OutlinedTextField(
+            SafeOutlinedTextField(
                 value = fileName,
                 onValueChange = { fileName = it },
-                label = { Text("Nombre del archivo") },
+                label = "Nombre del archivo",
+                placeholder = "Nombre del archivo",
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
