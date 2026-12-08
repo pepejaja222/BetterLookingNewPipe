@@ -110,6 +110,14 @@ object NewPipeRepository {
         trendingNextPage = null
     }
 
+    fun normalizeYouTubeWatchUrl(rawUrl: String): String {
+        if (rawUrl.contains("/shorts/")) {
+            val id = rawUrl.substringAfter("/shorts/").substringBefore("?").substringBefore("/")
+            if (id.isNotBlank()) return "https://www.youtube.com/watch?v=$id"
+        }
+        return rawUrl
+    }
+
     fun isShortVideo(item: VideoItem): Boolean {
         if (item.url.contains("/shorts/", ignoreCase = true)) return true
         if (item.duration.equals("SHORT", ignoreCase = true)) return true
@@ -145,9 +153,10 @@ object NewPipeRepository {
     }
 
     private fun fetchStreamInfoCached(videoUrl: String): StreamInfo {
-        streamInfoCache.get(videoUrl)?.let { return it }
-        val info = StreamInfo.getInfo(ServiceList.YouTube, videoUrl)
-        streamInfoCache.put(videoUrl, info)
+        val watchUrl = normalizeYouTubeWatchUrl(videoUrl)
+        streamInfoCache.get(watchUrl)?.let { return it }
+        val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+        streamInfoCache.put(watchUrl, info)
         return info
     }
 
@@ -174,98 +183,25 @@ object NewPipeRepository {
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
-            // 1. Si hay cuenta de Google iniciada, cargar las recomendaciones reales de inicio
-            val googleRecs = if (pageIndex == 0 && YouTubeAccountService.isAccountActive(context)) {
-                YouTubeAccountService.fetchAccountHomeRecommendations(context)
-                    .filterNot { isShortVideo(it) || it.url in existingUrls }
-            } else {
-                emptyList()
-            }
-
-            if (googleRecs.size >= 8) {
-                return@withAutoRetry googleRecs.distinctBy { it.url }
-            }
-
-            val subs = getSubscriptions(context).getOrDefault(emptyList())
-            val history = getHistory(context).getOrDefault(emptyList())
-
-            if (googleRecs.isEmpty() && subs.isEmpty() && history.isEmpty()) {
-                val trending = loadTrending(resetPage = pageIndex == 0).getOrThrow()
-                return@withAutoRetry trending
-                    .filterNot { isShortVideo(it) || it.url in existingUrls }
-                    .distinctBy { it.url }
-            }
-
-            val subVideos = mutableListOf<VideoItem>()
-            if (subs.isNotEmpty()) {
-                val batchSize = 4
-                val startIdx = (pageIndex * batchSize) % subs.size
-                val selectedSubs = (0 until minOf(batchSize, subs.size)).map { offset ->
-                    subs[(startIdx + offset) % subs.size]
+            if (YouTubeAccountService.isAccountActive(context)) {
+                val googleRecs = if (pageIndex == 0) {
+                    YouTubeAccountService.fetchAccountHomeRecommendations(context)
+                        .filterNot { isShortVideo(it) || it.url in existingUrls }
+                        .distinctBy { it.url }
+                } else {
+                    emptyList()
                 }
-                selectedSubs.forEach { sub ->
-                    if (sub.url.isNotBlank()) {
-                        runCatching {
-                            val info = ChannelInfo.getInfo(ServiceList.YouTube, sub.url)
-                            val tab = info.tabs.firstOrNull() ?: return@runCatching
-                            val tabInfo = ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
-                            val items = tabInfo.relatedItems
-                                .filterIsInstance<StreamInfoItem>()
-                                .map { it.toVideoItem() }
-                                .filterNot { isShortVideo(it) || it.url in existingUrls }
-                                .take(4)
-                            subVideos.addAll(items)
-                        }
-                    }
+                if (googleRecs.size >= 8) {
+                    return@withAutoRetry googleRecs
                 }
             }
 
-            val relatedVideos = mutableListOf<VideoItem>()
-            val seedPool = if (pageIndex == 0) {
-                (googleRecs.take(2).map { it.url } + history.take(4).map { it.url }).distinct().take(3)
-            } else {
-                val deeperHistory = history.drop(pageIndex * 2).take(2).map { it.url }
-                val fromCurrentFeed = existingUrls.toList().shuffled().take(2)
-                (deeperHistory + fromCurrentFeed).distinct().take(3)
-            }
-
-            seedPool.forEach { seedUrl ->
-                if (seedUrl.isNotBlank()) {
-                    runCatching {
-                        val info = fetchStreamInfoCached(seedUrl)
-                        val items = info.relatedItems
-                            .filterIsInstance<StreamInfoItem>()
-                            .map { it.toVideoItem() }
-                            .filterNot { isShortVideo(it) || it.url in existingUrls }
-                            .take(5)
-                        relatedVideos.addAll(items)
-                    }
-                }
-            }
-
-            val shuffledSubs = subVideos.shuffled()
-            val shuffledRelated = relatedVideos.shuffled()
-            val combined = mutableListOf<VideoItem>()
-            combined.addAll(googleRecs)
-
-            val maxLen = maxOf(shuffledSubs.size, shuffledRelated.size)
-            for (i in 0 until maxLen) {
-                if (i < shuffledSubs.size) combined.add(shuffledSubs[i])
-                if (i < shuffledRelated.size) combined.add(shuffledRelated[i])
-            }
-
-            val freshItems = combined
-                .filterNot { isShortVideo(it) || it.url in existingUrls }
-                .distinctBy { it.url }
-
-            if (freshItems.size >= 8) {
-                freshItems
-            } else {
-                val extraTrending = loadTrending(resetPage = pageIndex == 0)
-                    .getOrDefault(emptyList())
-                    .filterNot { isShortVideo(it) || it.url in existingUrls }
-                (freshItems + extraTrending).distinctBy { it.url }
-            }
+            // Motor de recomendación local personalizado (historial + suscripciones + listas + búsquedas)
+            LocalRecommendationEngine.generatePersonalizedPage(
+                context = context,
+                pageIndex = pageIndex,
+                existingUrls = existingUrls
+            )
         }
     }
 
@@ -277,12 +213,10 @@ object NewPipeRepository {
         withAutoRetry(attempts = 3) {
             val collected = mutableListOf<VideoItem>()
 
-            // 1. Si hay cuenta de Google iniciada, obtener sus Shorts personalizados
             if (YouTubeAccountService.isAccountActive(context)) {
                 collected.addAll(YouTubeAccountService.fetchAccountShorts(context, pageIndex))
             }
 
-            // 2. Complementar con búsqueda en NewPipe filtrada a formato vertical/corto
             if (collected.size < 8) {
                 val queries = listOf("#shorts", "shorts", "youtube shorts viral", "shorts español")
                 val query = queries[pageIndex % queries.size]
@@ -315,6 +249,9 @@ object NewPipeRepository {
 
     suspend fun searchVideos(query: String, context: Context? = null): Result<List<VideoItem>> =
         withContext(Dispatchers.IO) {
+            if (context != null) {
+                LocalRecommendationEngine.recordSearchTopic(context, query)
+            }
             withAutoRetry {
                 val extractor = ServiceList.YouTube.getSearchExtractor(query)
                 extractor.fetchPage()
@@ -419,7 +356,8 @@ object NewPipeRepository {
 
     suspend fun loadComments(videoUrl: String): Result<CommentsPageResult> = withContext(Dispatchers.IO) {
         withAutoRetry(attempts = 3) {
-            val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, videoUrl)
+            val watchUrl = normalizeYouTubeWatchUrl(videoUrl)
+            val commentsInfo = CommentsInfo.getInfo(ServiceList.YouTube, watchUrl)
             val items = commentsInfo.relatedItems
                 .filterIsInstance<CommentsInfoItem>()
                 .mapIndexed { idx, item -> item.toCommentItem("p0_$idx") }
@@ -433,7 +371,8 @@ object NewPipeRepository {
     suspend fun loadMoreComments(videoUrl: String, page: Page): Result<CommentsPageResult> =
         withContext(Dispatchers.IO) {
             withAutoRetry(attempts = 3) {
-                val more = CommentsInfo.getMoreItems(ServiceList.YouTube, videoUrl, page)
+                val watchUrl = normalizeYouTubeWatchUrl(videoUrl)
+                val more = CommentsInfo.getMoreItems(ServiceList.YouTube, watchUrl, page)
                 val items = more.items
                     .filterIsInstance<CommentsInfoItem>()
                     .mapIndexed { idx, item -> item.toCommentItem("p_${page.hashCode()}_$idx") }
