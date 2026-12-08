@@ -10,9 +10,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.media3.exoplayer.ExoPlayer
 import org.schabi.newpipe.ui.components.EmbeddedPlayer
 import org.schabi.newpipe.ui.data.VideoQualityOption
 
@@ -25,18 +28,32 @@ fun LocalPlayerScreen(
     onToggleFullscreen: () -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val localPlayer = remember(context) {
+        ExoPlayer.Builder(context).build().apply {
+            playWhenReady = true
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            localPlayer.release()
+        }
+    }
+
     val localOption = remember(uri) {
         VideoQualityOption(label = "Local", videoUrl = uri, audioUrl = null)
     }
 
     if (isFullscreen) {
         EmbeddedPlayer(
+            exoPlayer = localPlayer,
             qualities = emptyList(),
             selectedQuality = localOption,
             onSelectQuality = {},
             isFullscreen = true,
             onToggleFullscreen = onToggleFullscreen,
-            onBack = onBack,
+            onMinimize = onBack,
             modifier = Modifier.fillMaxSize()
         )
         return
@@ -44,12 +61,13 @@ fun LocalPlayerScreen(
 
     Column(modifier = Modifier.fillMaxSize()) {
         EmbeddedPlayer(
+            exoPlayer = localPlayer,
             qualities = emptyList(),
             selectedQuality = localOption,
             onSelectQuality = {},
             isFullscreen = false,
             onToggleFullscreen = onToggleFullscreen,
-            onBack = onBack,
+            onMinimize = onBack,
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
