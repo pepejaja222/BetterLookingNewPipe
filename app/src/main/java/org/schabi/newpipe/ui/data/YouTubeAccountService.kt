@@ -735,13 +735,13 @@ object YouTubeAccountService {
         val rawThumb = if (sources != null && sources.length() > 0) {
             sources.getJSONObject(sources.length() - 1).optString("url")
         } else ""
-
+        val parsedDuration = extractLockupDuration(lockup)
         return VideoItem(
             title = title,
             channel = channelName.ifBlank { "YouTube" },
             channelUrl = if (browseId.isNotBlank()) "https://www.youtube.com/channel/$browseId" else "",
             views = viewsText,
-            duration = "",
+            duration = parsedDuration,
             thumbnailUrl = normalizeImageUrl(rawThumb).ifBlank { "https://i.ytimg.com/vi/$videoId/hqdefault.jpg" },
             url = "https://www.youtube.com/watch?v=$videoId",
             channelAvatarUrl = normalizeImageUrl(rawAvatar)
