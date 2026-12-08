@@ -1,0 +1,35 @@
+name: Build Material 3 APK
+
+on:
+  push:
+    branches: [ "dev", "master", "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Preparar Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Dar permisos a gradlew
+        run: chmod +x gradlew
+
+      - name: Compilar APK Debug
+        run: ./gradlew assembleDebug
+
+      - name: Subir APK descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: NewPipe-Material3-APK
+          path: app/build/outputs/apk/debug/*.apk
