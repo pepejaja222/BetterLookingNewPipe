@@ -13,6 +13,7 @@ import androidx.annotation.OptIn
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
@@ -25,7 +26,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,11 +59,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -71,6 +71,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.NewMainActivity
 import org.schabi.newpipe.R
@@ -84,7 +85,6 @@ import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoItem
 import org.schabi.newpipe.ui.data.VideoQualityOption
 import org.schabi.newpipe.ui.theme.NewPipeTheme
-import kotlin.math.roundToInt
 
 private const val PLAYBACK_CHANNEL_ID = "newpipe_m3_playback"
 private const val PLAYBACK_NOTIFICATION_ID = 4401
@@ -115,16 +115,17 @@ fun NewPipeApp(
 
     var themeMode by remember { mutableStateOf(AppPreferences.getThemeMode(context)) }
     var dynamicColor by remember { mutableStateOf(AppPreferences.isDynamicColorEnabled(context)) }
+    var colorPalette by remember { mutableStateOf(AppPreferences.getColorPalette(context)) }
     var preferredQuality by remember { mutableStateOf(AppPreferences.getPreferredQuality(context)) }
 
-    // Estados persistentes de las pestañas para no recargar al cambiar de vista
+    // Estados persistentes de las pestañas para no recargar al cambiar entre ellas
     val homeFeedState = remember { PersistentFeedState() }
     val subsFeedState = remember { PersistentSubscriptionsState() }
 
     // ExoPlayer optimizado para arranque rápido de reproducción
     val exoPlayer = remember(context) {
         val fastLoadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 45_000, 750, 1_500)
+            .setBufferDurationsMs(12_000, 45_000, 600, 1_200)
             .build()
         ExoPlayer.Builder(context)
             .setLoadControl(fastLoadControl)
@@ -151,8 +152,8 @@ fun NewPipeApp(
         expandAnim.animateTo(
             targetValue = if (isPlayerExpanded) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.88f,
-                stiffness = Spring.StiffnessMediumLow
+                dampingRatio = 0.9f,
+                stiffness = Spring.StiffnessMedium
             )
         )
     }
@@ -326,7 +327,8 @@ fun NewPipeApp(
 
     NewPipeTheme(
         themeMode = themeMode,
-        dynamicColor = dynamicColor
+        dynamicColor = dynamicColor,
+        colorPalette = colorPalette
     ) {
         Scaffold(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -356,13 +358,13 @@ fun NewPipeApp(
                                                         isPlayerExpanded = true
                                                         expandAnim.animateTo(
                                                             1f,
-                                                            spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                            spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
                                                         )
                                                     } else {
                                                         isPlayerExpanded = false
                                                         expandAnim.animateTo(
                                                             0f,
-                                                            spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                            spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
                                                         )
                                                     }
                                                 }
@@ -382,18 +384,28 @@ fun NewPipeApp(
                                             .fillMaxHeight()
                                             .aspectRatio(16f / 9f)
                                             .clip(RoundedCornerShape(8.dp))
+                                            .background(MaterialTheme.colorScheme.surface)
                                     ) {
-                                        EmbeddedPlayer(
-                                            exoPlayer = exoPlayer,
-                                            qualities = activeVideoDetails?.qualities.orEmpty(),
-                                            selectedQuality = selectedQuality,
-                                            onSelectQuality = { selectedQuality = it },
-                                            isFullscreen = false,
-                                            isMiniMode = true,
-                                            onToggleFullscreen = {},
-                                            onMinimize = {},
-                                            modifier = Modifier.fillMaxSize()
-                                        )
+                                        if (expandAnim.value <= 0.05f) {
+                                            EmbeddedPlayer(
+                                                exoPlayer = exoPlayer,
+                                                qualities = activeVideoDetails?.qualities.orEmpty(),
+                                                selectedQuality = selectedQuality,
+                                                onSelectQuality = { selectedQuality = it },
+                                                isFullscreen = false,
+                                                isMiniMode = true,
+                                                onToggleFullscreen = {},
+                                                onMinimize = {},
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        } else {
+                                            AsyncImage(
+                                                model = activeVideoDetails?.thumbnailUrl.orEmpty(),
+                                                contentDescription = null,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize()
+                                            )
+                                        }
                                     }
 
                                     Spacer(modifier = Modifier.width(12.dp))
@@ -488,6 +500,7 @@ fun NewPipeApp(
                         SettingsScreen(
                             themeMode = themeMode,
                             dynamicColor = dynamicColor,
+                            colorPalette = colorPalette,
                             preferredQuality = preferredQuality,
                             onChangeThemeMode = { mode ->
                                 themeMode = mode
@@ -496,6 +509,10 @@ fun NewPipeApp(
                             onChangeDynamicColor = { enabled ->
                                 dynamicColor = enabled
                                 AppPreferences.setDynamicColorEnabled(context, enabled)
+                            },
+                            onChangeColorPalette = { palette ->
+                                colorPalette = palette
+                                AppPreferences.setColorPalette(context, palette)
                             },
                             onChangePreferredQuality = { quality ->
                                 preferredQuality = quality
@@ -526,15 +543,14 @@ fun NewPipeApp(
                     }
                 }
 
-                // Vista expandida del reproductor impulsada por expandAnim (0f..1f)
+                // Vista expandida del reproductor acelerada por GPU (graphicsLayer)
                 val targetUrl = activeVideoUrl
-                if (targetUrl != null && expandAnim.value > 0.01f) {
-                    val offsetPx = ((1f - expandAnim.value) * screenHeightPx).roundToInt()
+                if (targetUrl != null && expandAnim.value > 0.05f) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .offset { IntOffset(0, offsetPx) }
                             .graphicsLayer {
+                                translationY = (1f - expandAnim.value) * screenHeightPx
                                 alpha = (expandAnim.value * 1.4f).coerceIn(0f, 1f)
                             }
                             .pointerInput(isFullscreen, screenHeightPx) {
@@ -554,13 +570,13 @@ fun NewPipeApp(
                                                     isPlayerExpanded = false
                                                     expandAnim.animateTo(
                                                         0f,
-                                                        spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                        spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
                                                     )
                                                 } else {
                                                     isPlayerExpanded = true
                                                     expandAnim.animateTo(
                                                         1f,
-                                                        spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+                                                        spring(dampingRatio = 0.9f, stiffness = Spring.StiffnessMedium)
                                                     )
                                                 }
                                             }
