@@ -23,16 +23,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.VideoFile
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,12 +40,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import org.schabi.newpipe.ui.data.DownloadStreamOption
-import java.io.File
 
 private const val DOWNLOAD_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadBottomSheet(
     videoTitle: String,
@@ -56,10 +51,9 @@ fun DownloadBottomSheet(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var fileName by remember(videoTitle) {
         mutableStateOf(
-            videoTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(80)
+            videoTitle.replace(Regex("[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ _-]"), "_").take(70)
         )
     }
     var pendingOption by remember { mutableStateOf<DownloadStreamOption?>(null) }
@@ -75,15 +69,12 @@ fun DownloadBottomSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState
-    ) {
+    SafeBottomSheet(onDismiss = onDismiss) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(horizontal = 20.dp, vertical = 4.dp)
         ) {
             Text(
                 text = "Descargar",
@@ -172,34 +163,35 @@ private fun enqueueSystemDownload(
     option: DownloadStreamOption
 ) {
     try {
+        if (!option.url.startsWith("http://") && !option.url.startsWith("https://")) {
+            Toast.makeText(context, "Este formato no admite descarga directa", Toast.LENGTH_SHORT).show()
+            return
+        }
+
         val safeName = title
             .replace(Regex("[^a-zA-Z0-9áéíóúÁÉÍÓÚñÑüÜ _-]"), "_")
             .trim()
             .ifBlank { "NewPipe_Media" }
         val fullFileName = "$safeName.${option.extension}"
+
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
         if (dm == null) {
             Toast.makeText(context, "Gestor de descargas no disponible", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val baseRequest = DownloadManager.Request(Uri.parse(option.url))
+        val request = DownloadManager.Request(Uri.parse(option.url))
             .setTitle(fullFileName)
             .setDescription("Descargando con NewPipe")
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .addRequestHeader("User-Agent", DOWNLOAD_USER_AGENT)
 
         try {
-            val publicDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "NewPipe"
-            )
-            if (!publicDir.exists()) publicDir.mkdirs()
-            baseRequest.setDestinationInExternalPublicDir(
+            request.setDestinationInExternalPublicDir(
                 Environment.DIRECTORY_DOWNLOADS,
                 "NewPipe/$fullFileName"
             )
-            dm.enqueue(baseRequest)
+            dm.enqueue(request)
         } catch (_: Throwable) {
             val fallbackRequest = DownloadManager.Request(Uri.parse(option.url))
                 .setTitle(fullFileName)
@@ -218,7 +210,7 @@ private fun enqueueSystemDownload(
     } catch (t: Throwable) {
         Toast.makeText(
             context,
-            "Error al descargar: ${t.localizedMessage ?: "URL no válida"}",
+            "No se pudo descargar: ${t.localizedMessage ?: "Error desconocido"}",
             Toast.LENGTH_LONG
         ).show()
     }
