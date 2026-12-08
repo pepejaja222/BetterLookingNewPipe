@@ -192,3 +192,4 @@ jetbrains-kotlin-parcelize = { id = "org.jetbrains.kotlin.plugin.parcelize", ver
 jetbrains-kotlinx-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 koin = { id = "io.insert-koin.compiler.plugin", version.ref = "koin-plugin" }
 sonarqube = { id = "org.sonarqube", version.ref = "sonarqube" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version = "2.4.21" }
