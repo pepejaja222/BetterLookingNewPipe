@@ -76,6 +76,8 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.NewMainActivity
 import org.schabi.newpipe.R
@@ -162,8 +164,9 @@ fun NewPipeApp(
     var isVideoLoading by remember { mutableStateOf(false) }
     var videoError by remember { mutableStateOf<String?>(null) }
     var isPlayerExpanded by remember { mutableStateOf(!initialVideoUrl.isNullOrBlank()) }
+    var videoLoadJob by remember { mutableStateOf<Job?>(null) }
 
-    // Animatable leído SOLO en graphicsLayer para 0 recomposiciones durante el gesto
+    // Animatable leído EXCLUSIVAMENTE en graphicsLayer -> 0 recomposiciones durante el gesto
     val expandAnim = remember { Animatable(if (!initialVideoUrl.isNullOrBlank()) 1f else 0f) }
 
     var contextMenuVideo by remember { mutableStateOf<VideoItem?>(null) }
@@ -173,8 +176,8 @@ fun NewPipeApp(
         expandAnim.animateTo(
             targetValue = if (isPlayerExpanded) 1f else 0f,
             animationSpec = spring(
-                dampingRatio = 0.92f,
-                stiffness = Spring.StiffnessMedium
+                dampingRatio = 0.90f,
+                stiffness = Spring.StiffnessMediumLow
             )
         )
     }
@@ -265,22 +268,33 @@ fun NewPipeApp(
     }
 
     fun loadActiveVideo(url: String) {
-        scope.launch {
-            isVideoLoading = true
-            videoError = null
-            NewPipeRepository.loadVideoDetails(url, context)
-                .onSuccess { info ->
-                    activeVideoDetails = info
-                    selectedQuality = info.qualities.firstOrNull {
-                        it.label.contains(preferredQuality, ignoreCase = true)
-                    } ?: info.qualities.firstOrNull()
-                    updatePlaybackNotification()
-                    NewPipeRepository.markVideoAsWatched(context, url)
+        videoLoadJob?.cancel()
+        videoLoadJob = scope.launch {
+            try {
+                isVideoLoading = true
+                videoError = null
+                NewPipeRepository.loadVideoDetails(url, context)
+                    .onSuccess { info ->
+                        if (activeVideoUrl != url) return@onSuccess
+                        activeVideoDetails = info
+                        selectedQuality = info.qualities.firstOrNull {
+                            it.label.contains(preferredQuality, ignoreCase = true)
+                        } ?: info.qualities.firstOrNull()
+                        updatePlaybackNotification()
+                        launch { NewPipeRepository.markVideoAsWatched(context, url) }
+                    }
+                    .onFailure {
+                        if (activeVideoUrl == url) {
+                            videoError = it.localizedMessage ?: "No se pudo cargar el video"
+                        }
+                    }
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (activeVideoUrl == url) {
+                    isVideoLoading = false
                 }
-                .onFailure {
-                    videoError = it.localizedMessage ?: "No se pudo cargar el video"
-                }
-            isVideoLoading = false
+            }
         }
     }
 
@@ -288,6 +302,7 @@ fun NewPipeApp(
         if (url.isBlank()) return
         if (isFullscreen) onSetFullscreen(false)
         if (activeVideoUrl != url) {
+            videoLoadJob?.cancel()
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
             activeVideoDetails = null
@@ -299,6 +314,7 @@ fun NewPipeApp(
     }
 
     fun closeMiniPlayer() {
+        videoLoadJob?.cancel()
         if (isFullscreen) onSetFullscreen(false)
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
@@ -312,8 +328,9 @@ fun NewPipeApp(
     }
 
     LaunchedEffect(initialVideoUrl) {
-        if (!initialVideoUrl.isNullOrBlank() && activeVideoDetails == null) {
-            loadActiveVideo(initialVideoUrl)
+        val incoming = initialVideoUrl?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (activeVideoUrl != incoming || activeVideoDetails == null) {
+            openVideo(incoming)
         }
     }
 
@@ -337,6 +354,13 @@ fun NewPipeApp(
 
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.MainTabs) }
     val currentRoute = backStack.last()
+
+    // Si entras en Shorts, pausar el reproductor principal para evitar audios superpuestos
+    LaunchedEffect(selectedTabId, currentRoute, isPlayerExpanded) {
+        if (selectedTabId == "shorts" && currentRoute is AppRoute.MainTabs && !isPlayerExpanded) {
+            if (exoPlayer.isPlaying) exoPlayer.pause()
+        }
+    }
 
     fun navigate(route: AppRoute) {
         if (isFullscreen) onSetFullscreen(false)
@@ -390,7 +414,7 @@ fun NewPipeApp(
                                                     } else {
                                                         expandAnim.animateTo(
                                                             0f,
-                                                            spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
+                                                            spring(dampingRatio = 0.90f, stiffness = Spring.StiffnessMediumLow)
                                                         )
                                                     }
                                                 }
@@ -523,7 +547,7 @@ fun NewPipeApp(
                             )
                             "shorts" -> ShortsScreen(
                                 shortsState = shortsFeedState,
-                                isActiveTab = !isPlayerExpanded && activeVideoUrl == null,
+                                isActiveTab = !isPlayerExpanded && !isPlaying,
                                 onOpenChannel = { navigate(AppRoute.Channel(it)) },
                                 onOpenDownloadSheet = { details -> externalDownloadDetails = details },
                                 onPlayBackground = { info ->
@@ -588,7 +612,9 @@ fun NewPipeApp(
                                 accountRevision += 1
                                 NewPipeRepository.clearCache()
                                 homeFeedState.videos = emptyList()
+                                homeFeedState.cachedHomeVideos = emptyList()
                                 homeFeedState.pageIndex = 0
+                                homeFeedState.hasMore = true
                                 shortsFeedState.shorts = emptyList()
                                 shortsFeedState.pageIndex = 0
                                 subsFeedState.hasLoadedOnce = false
@@ -618,8 +644,8 @@ fun NewPipeApp(
                     }
                 }
 
-                // Vista del reproductor siempre montada mientras hay video activo;
-                // la traslación y opacidad ocurren 100% en GPU sin recomponer el árbol
+                // Vista del reproductor montada de forma persistente mientras hay vídeo activo:
+                // 0 recomposiciones durante el gesto y sin destruir el TextureView al minimizar
                 val targetUrl = activeVideoUrl
                 if (targetUrl != null) {
                     Box(
@@ -628,7 +654,7 @@ fun NewPipeApp(
                             .graphicsLayer {
                                 val progress = expandAnim.value
                                 translationY = (1f - progress) * screenHeightPx
-                                alpha = if (progress <= 0.01f) 0f else (progress * 1.4f).coerceIn(0f, 1f)
+                                alpha = if (progress <= 0.01f) 0f else (progress * 1.35f).coerceIn(0f, 1f)
                             }
                             .then(
                                 if (isPlayerExpanded && !isFullscreen) {
@@ -649,7 +675,7 @@ fun NewPipeApp(
                                                     } else {
                                                         expandAnim.animateTo(
                                                             1f,
-                                                            spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMedium)
+                                                            spring(dampingRatio = 0.90f, stiffness = Spring.StiffnessMediumLow)
                                                         )
                                                     }
                                                 }
@@ -661,36 +687,34 @@ fun NewPipeApp(
                                 }
                             )
                     ) {
-                        if (isPlayerExpanded || expandAnim.value > 0.01f) {
-                            VideoDetailScreen(
-                                exoPlayer = exoPlayer,
-                                videoUrl = targetUrl,
-                                details = activeVideoDetails,
-                                selectedQuality = selectedQuality,
-                                isLoading = isVideoLoading,
-                                errorMessage = videoError,
-                                onRetry = { loadActiveVideo(targetUrl) },
-                                onSelectQuality = { selectedQuality = it },
-                                isFullscreen = isFullscreen,
-                                onToggleFullscreen = { onSetFullscreen(!isFullscreen) },
-                                onMinimize = {
-                                    if (isFullscreen) onSetFullscreen(false)
-                                    isPlayerExpanded = false
-                                },
-                                onOpenVideo = { openVideo(it) },
-                                onLongPressVideo = { contextMenuVideo = it },
-                                onOpenChannel = { navigate(AppRoute.Channel(it)) },
-                                onPlayBackground = { info ->
-                                    exoPlayer.pause()
-                                    onPlayBackground(info)
-                                },
-                                onPlayPopup = { info ->
-                                    exoPlayer.pause()
-                                    onPlayPopup(info)
-                                },
-                                onShare = onShare
-                            )
-                        }
+                        VideoDetailScreen(
+                            exoPlayer = exoPlayer,
+                            videoUrl = targetUrl,
+                            details = activeVideoDetails,
+                            selectedQuality = selectedQuality,
+                            isLoading = isVideoLoading,
+                            errorMessage = videoError,
+                            onRetry = { loadActiveVideo(targetUrl) },
+                            onSelectQuality = { selectedQuality = it },
+                            isFullscreen = isFullscreen,
+                            onToggleFullscreen = { onSetFullscreen(!isFullscreen) },
+                            onMinimize = {
+                                if (isFullscreen) onSetFullscreen(false)
+                                isPlayerExpanded = false
+                            },
+                            onOpenVideo = { openVideo(it) },
+                            onLongPressVideo = { contextMenuVideo = it },
+                            onOpenChannel = { navigate(AppRoute.Channel(it)) },
+                            onPlayBackground = { info ->
+                                exoPlayer.pause()
+                                onPlayBackground(info)
+                            },
+                            onPlayPopup = { info ->
+                                exoPlayer.pause()
+                                onPlayPopup(info)
+                            },
+                            onShare = onShare
+                        )
                     }
                 }
             }
