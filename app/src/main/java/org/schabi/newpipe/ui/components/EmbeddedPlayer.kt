@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -68,6 +69,7 @@ import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import kotlinx.coroutines.delay
 import org.schabi.newpipe.ui.data.AppPreferences
+import org.schabi.newpipe.ui.data.AudioTrackOption
 import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.data.VideoQualityOption
 import java.util.Locale
@@ -86,10 +88,14 @@ fun EmbeddedPlayer(
     isMiniMode: Boolean = false,
     onToggleFullscreen: () -> Unit,
     onMinimize: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    audioTracks: List<AudioTrackOption> = emptyList(),
+    selectedAudioTrack: AudioTrackOption? = null,
+    onSelectAudioTrack: (AudioTrackOption) -> Unit = {}
 ) {
     val context = LocalContext.current
     var showQualityMenu by remember { mutableStateOf(false) }
+    var showAudioMenu by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(exoPlayer.isPlaying) }
     var isBuffering by remember { mutableStateOf(exoPlayer.playbackState == Player.STATE_BUFFERING) }
@@ -100,14 +106,12 @@ fun EmbeddedPlayer(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableFloatStateOf(0f) }
 
-    // Clave para distinguir cambio de calidad dentro del mismo vídeo frente a un vídeo nuevo
     val currentVideoGroupKey = remember(qualities) {
         qualities.firstOrNull()?.videoUrl.orEmpty()
     }
     var lastLoadedGroupKey by remember { mutableStateOf("") }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
 
-    // Aplicar velocidad por defecto al iniciar el reproductor
     LaunchedEffect(exoPlayer) {
         val defaultSpeed = AppPreferences.getDefaultPlaybackSpeed(context)
             .removeSuffix("x")
@@ -116,7 +120,6 @@ fun EmbeddedPlayer(
         exoPlayer.setPlaybackSpeed(defaultSpeed)
     }
 
-    // Escuchar estado del reproductor y errores (con fallback automático a la siguiente calidad)
     DisposableEffect(exoPlayer, qualities, selectedQuality) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -150,7 +153,6 @@ fun EmbeddedPlayer(
         }
     }
 
-    // Limpiar la referencia del TextureView al desmontar
     DisposableEffect(exoPlayer) {
         onDispose {
             textureViewRef?.let { tv ->
@@ -159,7 +161,6 @@ fun EmbeddedPlayer(
         }
     }
 
-    // Actualizar barra de tiempo solo cuando los controles están visibles y no en modo mini
     LaunchedEffect(exoPlayer, showControls, isMiniMode) {
         while (!isMiniMode && showControls) {
             if (!isScrubbing) {
@@ -171,24 +172,28 @@ fun EmbeddedPlayer(
         }
     }
 
-    // Auto-ocultar controles tras 3.5 s si está reproduciendo
-    LaunchedEffect(showControls, isPlaying, showQualityMenu, isScrubbing) {
-        if (showControls && isPlaying && !showQualityMenu && !isScrubbing) {
+    LaunchedEffect(showControls, isPlaying, showQualityMenu, showAudioMenu, isScrubbing) {
+        if (showControls && isPlaying && !showQualityMenu && !showAudioMenu && !isScrubbing) {
             delay(3_500L)
             showControls = false
         }
     }
 
-    // Cargar stream usando caché de disco de MediaCacheManager
-    LaunchedEffect(selectedQuality, currentVideoGroupKey) {
+    LaunchedEffect(selectedQuality, selectedAudioTrack, currentVideoGroupKey) {
         val option = selectedQuality ?: return@LaunchedEffect
+        val effectiveAudioUrl = if (option.audioUrl != null) {
+            selectedAudioTrack?.url?.takeIf { it.isNotBlank() } ?: option.audioUrl
+        } else {
+            null
+        }
+
         val currentTag = exoPlayer.currentMediaItem?.mediaId
-        val targetTag = "${option.videoUrl}|${option.audioUrl.orEmpty()}"
+        val targetTag = "${option.videoUrl}|${effectiveAudioUrl.orEmpty()}"
         if (currentTag == targetTag) return@LaunchedEffect
 
-        val isSameVideoQualitySwitch =
+        val isSameVideoSwitch =
             lastLoadedGroupKey.isNotEmpty() && lastLoadedGroupKey == currentVideoGroupKey
-        val resumePosition = if (isSameVideoQualitySwitch && exoPlayer.mediaItemCount > 0) {
+        val resumePosition = if (isSameVideoSwitch && exoPlayer.mediaItemCount > 0) {
             exoPlayer.currentPosition.coerceAtLeast(0L)
         } else {
             0L
@@ -204,13 +209,13 @@ fun EmbeddedPlayer(
         val cachedDataSourceFactory = MediaCacheManager.buildVideoDataSourceFactory(context, httpFactory)
         val mediaSourceFactory = ProgressiveMediaSource.Factory(cachedDataSourceFactory)
 
-        if (option.audioUrl != null) {
+        if (effectiveAudioUrl != null) {
             val videoItem = MediaItem.Builder()
                 .setMediaId(targetTag)
                 .setUri(option.videoUrl)
                 .build()
             val audioItem = MediaItem.Builder()
-                .setUri(option.audioUrl)
+                .setUri(effectiveAudioUrl)
                 .build()
             val videoSource = mediaSourceFactory.createMediaSource(videoItem)
             val audioSource = mediaSourceFactory.createMediaSource(audioItem)
@@ -242,7 +247,6 @@ fun EmbeddedPlayer(
                 showControls = !showControls
             }
     ) {
-        // TextureView puro: anima a 60/120 fps en Compose sin pantallazos negros
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).apply {
@@ -285,7 +289,6 @@ fun EmbeddedPlayer(
                         .fillMaxSize()
                         .background(Color.Black.copy(alpha = 0.36f))
                 ) {
-                    // Barra superior: minimizar, calidad y pantalla completa
                     Surface(
                         color = Color.Black.copy(alpha = 0.45f),
                         shape = RoundedCornerShape(50),
@@ -309,6 +312,44 @@ fun EmbeddedPlayer(
                             .align(Alignment.TopEnd)
                             .padding(8.dp)
                     ) {
+                        // Selector de idioma / pista de audio
+                        if (audioTracks.size > 1) {
+                            Box {
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.45f),
+                                    shape = RoundedCornerShape(50),
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    IconButton(onClick = { showAudioMenu = true }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Translate,
+                                            contentDescription = "Idioma de audio",
+                                            tint = Color.White
+                                        )
+                                    }
+                                }
+
+                                DropdownMenu(
+                                    expanded = showAudioMenu,
+                                    onDismissRequest = { showAudioMenu = false }
+                                ) {
+                                    audioTracks.forEach { track ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                val prefix = if (track.id == selectedAudioTrack?.id) "✓ " else ""
+                                                Text("$prefix${track.label}")
+                                            },
+                                            onClick = {
+                                                showAudioMenu = false
+                                                onSelectAudioTrack(track)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Selector de calidad
                         if (qualities.isNotEmpty()) {
                             Box {
                                 Surface(
@@ -363,7 +404,6 @@ fun EmbeddedPlayer(
                         }
                     }
 
-                    // Controles centrales: -10s / Play-Pause / +10s
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -410,7 +450,6 @@ fun EmbeddedPlayer(
                         }
                     }
 
-                    // Barra inferior de progreso y tiempos
                     if (durationMs > 0L) {
                         val shownPos = if (isScrubbing) scrubPositionMs.toLong() else currentPosMs
                         Column(
