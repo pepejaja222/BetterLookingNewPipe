@@ -47,6 +47,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -74,8 +75,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.ui.components.VideoCard
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.NewPipeRepository
@@ -83,11 +87,13 @@ import org.schabi.newpipe.ui.data.VideoItem
 
 class PersistentFeedState {
     var videos by mutableStateOf<List<VideoItem>>(emptyList())
+    var cachedHomeVideos by mutableStateOf<List<VideoItem>>(emptyList())
     var pageIndex by mutableIntStateOf(0)
     var hasMore by mutableStateOf(true)
     var isInitialLoading by mutableStateOf(false)
     var isRefreshing by mutableStateOf(false)
     var isLoadingMore by mutableStateOf(false)
+    var loadMoreFailed by mutableStateOf(false)
     var errorMessage by mutableStateOf<String?>(null)
     var isSearching by mutableStateOf(false)
     var searchQuery by mutableStateOf("")
@@ -109,12 +115,26 @@ fun HomeScreen(
     val focusRequester = remember { FocusRequester() }
     val refreshInterval = remember { AppPreferences.getFeedRefreshInterval(context) }
 
-    // Escucha cambios en Ajustes para actualizar las columnas del feed al instante
     var feedColumns by remember { mutableIntStateOf(AppPreferences.getFeedGridColumns(context)) }
+    var feedConfigVersion by remember { mutableIntStateOf(0) }
+    var activeLoadJob by remember { mutableStateOf<Job?>(null) }
+    var activeMoreJob by remember { mutableStateOf<Job?>(null) }
+
     DisposableEffect(context) {
         val prefs = context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
-        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-            feedColumns = AppPreferences.getFeedGridColumns(context)
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                "feed_grid_columns_key" -> {
+                    feedColumns = AppPreferences.getFeedGridColumns(context)
+                }
+                "content_country_key",
+                "content_language_key",
+                "yt_account_logged_in",
+                "yt_account_cookies",
+                "enable_personalized_feed_key" -> {
+                    feedConfigVersion += 1
+                }
+            }
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -123,9 +143,14 @@ fun HomeScreen(
     var showSuggestions by remember { mutableStateOf(false) }
     var searchSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    fun loadInitialOrRefresh(fromPull: Boolean = false, silent: Boolean = false) {
-        if (feedState.isInitialLoading || feedState.isRefreshing) return
-        scope.launch {
+    fun loadInitialOrRefresh(fromPull: Boolean = false, silent: Boolean = false, force: Boolean = false) {
+        if (!force && (feedState.isInitialLoading || feedState.isRefreshing)) return
+        activeLoadJob?.cancel()
+        activeMoreJob?.cancel()
+        feedState.isLoadingMore = false
+        feedState.loadMoreFailed = false
+
+        val job = scope.launch {
             try {
                 if (fromPull) {
                     feedState.isRefreshing = true
@@ -134,48 +159,87 @@ fun HomeScreen(
                     feedState.errorMessage = null
                 }
 
-                NewPipeRepository.loadPersonalizedFeedPage(
-                    context = context,
-                    pageIndex = 0,
-                    existingUrls = emptySet()
-                ).onSuccess { newList ->
-                    if (newList.isNotEmpty()) {
-                        feedState.videos = newList
-                        feedState.pageIndex = 1
-                        feedState.hasMore = true
-                        feedState.lastLoadedAtMs = System.currentTimeMillis()
-                    }
-                    feedState.errorMessage = null
-                }.onFailure { err ->
+                val result = withTimeoutOrNull(18_000L) {
+                    NewPipeRepository.loadPersonalizedFeedPage(
+                        context = context,
+                        pageIndex = 0,
+                        existingUrls = emptySet()
+                    )
+                }
+
+                if (result == null) {
                     if (!silent && feedState.videos.isEmpty()) {
-                        feedState.errorMessage = err.localizedMessage ?: "No se pudo conectar con YouTube"
+                        feedState.errorMessage = "Tiempo de espera agotado al conectar con YouTube"
+                    }
+                } else {
+                    result.onSuccess { rawList ->
+                        val deduped = rawList.filter { it.url.isNotBlank() }.distinctBy { it.url }
+                        if (deduped.isNotEmpty()) {
+                            feedState.videos = deduped
+                            feedState.cachedHomeVideos = deduped
+                            feedState.pageIndex = 1
+                            feedState.hasMore = true
+                            feedState.lastLoadedAtMs = System.currentTimeMillis()
+                            feedState.errorMessage = null
+                        } else if (!silent && feedState.videos.isEmpty()) {
+                            feedState.errorMessage = "YouTube no devolvió vídeos para esta región"
+                        }
+                    }.onFailure { err ->
+                        if (!silent && feedState.videos.isEmpty()) {
+                            feedState.errorMessage = err.localizedMessage ?: "No se pudo conectar con YouTube"
+                        }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
                 feedState.isInitialLoading = false
                 feedState.isRefreshing = false
             }
         }
+        activeLoadJob = job
     }
 
     fun loadNextPage() {
-        if (feedState.isSearching || feedState.isLoadingMore || feedState.isInitialLoading || !feedState.hasMore) return
-        scope.launch {
+        if (feedState.isSearching ||
+            feedState.isLoadingMore ||
+            feedState.isInitialLoading ||
+            feedState.isRefreshing ||
+            !feedState.hasMore
+        ) return
+
+        feedState.loadMoreFailed = false
+        activeMoreJob = scope.launch {
             try {
                 feedState.isLoadingMore = true
                 val existing = feedState.videos.map { it.url }.toSet()
-                NewPipeRepository.loadPersonalizedFeedPage(
-                    context = context,
-                    pageIndex = feedState.pageIndex,
-                    existingUrls = existing
-                ).onSuccess { more ->
-                    if (more.isEmpty()) {
-                        feedState.hasMore = false
-                    } else {
-                        feedState.videos = (feedState.videos + more).distinctBy { it.url }
-                        feedState.pageIndex += 1
+                val result = withTimeoutOrNull(15_000L) {
+                    NewPipeRepository.loadPersonalizedFeedPage(
+                        context = context,
+                        pageIndex = feedState.pageIndex,
+                        existingUrls = existing
+                    )
+                }
+
+                if (result == null) {
+                    feedState.loadMoreFailed = true
+                } else {
+                    result.onSuccess { more ->
+                        val cleanMore = more.filter { it.url.isNotBlank() && it.url !in existing }
+                        if (cleanMore.isEmpty()) {
+                            feedState.hasMore = false
+                        } else {
+                            val merged = (feedState.videos + cleanMore).distinctBy { it.url }
+                            feedState.videos = merged
+                            feedState.cachedHomeVideos = merged
+                            feedState.pageIndex += 1
+                        }
+                    }.onFailure {
+                        feedState.loadMoreFailed = true
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
                 feedState.isLoadingMore = false
             }
@@ -188,20 +252,46 @@ fun HomeScreen(
         showSuggestions = false
         searchSuggestions = emptyList()
         focusManager.clearFocus()
-        scope.launch {
+        activeLoadJob?.cancel()
+        activeMoreJob?.cancel()
+
+        activeLoadJob = scope.launch {
             try {
                 feedState.isInitialLoading = true
+                feedState.isRefreshing = false
                 feedState.errorMessage = null
-                NewPipeRepository.searchVideos(trimmed, context)
-                    .onSuccess { feedState.videos = it }
-                    .onFailure { feedState.errorMessage = it.localizedMessage ?: "Error en la búsqueda" }
+                val result = withTimeoutOrNull(15_000L) {
+                    NewPipeRepository.searchVideos(trimmed, context)
+                }
+                if (result == null) {
+                    feedState.errorMessage = "La búsqueda tardó demasiado. Inténtalo de nuevo."
+                } else {
+                    result.onSuccess { list ->
+                        feedState.videos = list.filter { it.url.isNotBlank() }.distinctBy { it.url }
+                    }.onFailure {
+                        feedState.errorMessage = it.localizedMessage ?: "Error en la búsqueda"
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } finally {
                 feedState.isInitialLoading = false
             }
         }
     }
 
-    // Sugerencias instantáneas conforme escribes (con debounce de 160 ms)
+    // Recargar automáticamente si cambian país, idioma o cuenta en Ajustes
+    LaunchedEffect(feedConfigVersion) {
+        if (feedConfigVersion > 0 && !feedState.isSearching) {
+            feedState.videos = emptyList()
+            feedState.cachedHomeVideos = emptyList()
+            feedState.pageIndex = 0
+            feedState.hasMore = true
+            loadInitialOrRefresh(force = true)
+        }
+    }
+
+    // Sugerencias instantáneas conforme escribes
     LaunchedEffect(feedState.searchQuery, feedState.isSearching, showSuggestions) {
         if (!feedState.isSearching || !showSuggestions) {
             searchSuggestions = emptyList()
@@ -212,8 +302,10 @@ fun HomeScreen(
             searchSuggestions = emptyList()
             return@LaunchedEffect
         }
-        delay(160L)
-        searchSuggestions = NewPipeRepository.getSearchSuggestions(clean)
+        delay(180L)
+        searchSuggestions = withTimeoutOrNull(4_000L) {
+            NewPipeRepository.getSearchSuggestions(clean)
+        }.orEmpty()
     }
 
     LaunchedEffect(Unit) {
@@ -238,7 +330,7 @@ fun HomeScreen(
         derivedStateOf {
             val total = feedState.gridState.layoutInfo.totalItemsCount
             val lastVisible = feedState.gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 5
+            total >= 6 && lastVisible >= total - 4 && !feedState.loadMoreFailed
         }
     }
 
@@ -271,12 +363,18 @@ fun HomeScreen(
                 ) {
                     IconButton(onClick = {
                         focusManager.clearFocus()
+                        activeLoadJob?.cancel()
                         showSuggestions = false
                         searchSuggestions = emptyList()
                         feedState.isSearching = false
                         feedState.searchQuery = ""
-                        feedState.videos = emptyList()
-                        loadInitialOrRefresh()
+                        feedState.errorMessage = null
+                        if (feedState.cachedHomeVideos.isNotEmpty()) {
+                            feedState.videos = feedState.cachedHomeVideos
+                        } else {
+                            feedState.videos = emptyList()
+                            loadInitialOrRefresh(force = true)
+                        }
                     }) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -353,7 +451,12 @@ fun HomeScreen(
                     Text("Para ti", style = MaterialTheme.typography.titleLarge)
                 },
                 actions = {
-                    IconButton(onClick = { feedState.isSearching = true }) {
+                    IconButton(onClick = {
+                        if (feedState.videos.isNotEmpty()) {
+                            feedState.cachedHomeVideos = feedState.videos
+                        }
+                        feedState.isSearching = true
+                    }) {
                         Icon(Icons.Default.Search, contentDescription = "Buscar")
                     }
                 }
@@ -366,7 +469,7 @@ fun HomeScreen(
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                items(searchSuggestions, key = { it }) { suggestion ->
+                items(searchSuggestions.distinct(), key = { it }) { suggestion ->
                     ListItem(
                         headlineContent = { Text(suggestion, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         leadingContent = { Icon(Icons.Default.Search, contentDescription = null) },
@@ -393,7 +496,7 @@ fun HomeScreen(
                     if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
                         runSearch(feedState.searchQuery)
                     } else {
-                        loadInitialOrRefresh(fromPull = true)
+                        loadInitialOrRefresh(fromPull = true, force = true)
                     }
                 },
                 modifier = Modifier
@@ -423,7 +526,7 @@ fun HomeScreen(
                                 if (feedState.isSearching && feedState.searchQuery.isNotBlank()) {
                                     runSearch(feedState.searchQuery)
                                 } else {
-                                    loadInitialOrRefresh()
+                                    loadInitialOrRefresh(force = true)
                                 }
                             }) {
                                 Text("Reintentar")
@@ -444,7 +547,7 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Spacer(modifier = Modifier.height(12.dp))
-                            Button(onClick = { loadInitialOrRefresh() }) {
+                            Button(onClick = { loadInitialOrRefresh(force = true) }) {
                                 Text("Recargar")
                             }
                         }
@@ -493,6 +596,19 @@ fun HomeScreen(
                                         contentAlignment = Alignment.Center
                                     ) {
                                         CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                            } else if (feedState.loadMoreFailed) {
+                                item(span = { GridItemSpan(maxLineSpan) }) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        TextButton(onClick = { loadNextPage() }) {
+                                            Text("No se pudieron cargar más vídeos · Reintentar")
+                                        }
                                     }
                                 }
                             }
