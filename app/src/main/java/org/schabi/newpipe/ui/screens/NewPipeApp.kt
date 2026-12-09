@@ -85,6 +85,7 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.DownloadBottomSheet
 import org.schabi.newpipe.ui.components.VideoOptionsBottomSheet
 import org.schabi.newpipe.ui.data.AppPreferences
+import org.schabi.newpipe.ui.data.AudioTrackOption
 import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
@@ -145,7 +146,6 @@ fun NewPipeApp(
         }
     }
 
-    // Estados persistentes de las pestañas
     val homeFeedState = remember { PersistentFeedState() }
     val shortsFeedState = remember { PersistentShortsState() }
     val subsFeedState = remember { PersistentSubscriptionsState() }
@@ -161,12 +161,12 @@ fun NewPipeApp(
     var activeVideoUrl by remember { mutableStateOf<String?>(initialVideoUrl?.takeIf { it.isNotBlank() }) }
     var activeVideoDetails by remember { mutableStateOf<VideoDetails?>(null) }
     var selectedQuality by remember { mutableStateOf<VideoQualityOption?>(null) }
+    var selectedAudioTrack by remember { mutableStateOf<AudioTrackOption?>(null) }
     var isVideoLoading by remember { mutableStateOf(false) }
     var videoError by remember { mutableStateOf<String?>(null) }
     var isPlayerExpanded by remember { mutableStateOf(!initialVideoUrl.isNullOrBlank()) }
     var videoLoadJob by remember { mutableStateOf<Job?>(null) }
 
-    // Animatable leído EXCLUSIVAMENTE en graphicsLayer -> 0 recomposiciones durante el gesto
     val expandAnim = remember { Animatable(if (!initialVideoUrl.isNullOrBlank()) 1f else 0f) }
 
     var contextMenuVideo by remember { mutableStateOf<VideoItem?>(null) }
@@ -280,6 +280,7 @@ fun NewPipeApp(
                         selectedQuality = info.qualities.firstOrNull {
                             it.label.contains(preferredQuality, ignoreCase = true)
                         } ?: info.qualities.firstOrNull()
+                        selectedAudioTrack = info.audioTracks.firstOrNull()
                         updatePlaybackNotification()
                         launch { NewPipeRepository.markVideoAsWatched(context, url) }
                     }
@@ -307,6 +308,7 @@ fun NewPipeApp(
             exoPlayer.clearMediaItems()
             activeVideoDetails = null
             selectedQuality = null
+            selectedAudioTrack = null
             activeVideoUrl = url
             loadActiveVideo(url)
         }
@@ -321,6 +323,7 @@ fun NewPipeApp(
         activeVideoUrl = null
         activeVideoDetails = null
         selectedQuality = null
+        selectedAudioTrack = null
         isPlayerExpanded = false
         scope.launch { expandAnim.snapTo(0f) }
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
@@ -355,7 +358,6 @@ fun NewPipeApp(
     val backStack = remember { mutableStateListOf<AppRoute>(AppRoute.MainTabs) }
     val currentRoute = backStack.last()
 
-    // Si entras en Shorts, pausar el reproductor principal para evitar audios superpuestos
     LaunchedEffect(selectedTabId, currentRoute, isPlayerExpanded) {
         if (selectedTabId == "shorts" && currentRoute is AppRoute.MainTabs && !isPlayerExpanded) {
             if (exoPlayer.isPlaying) exoPlayer.pause()
@@ -644,8 +646,6 @@ fun NewPipeApp(
                     }
                 }
 
-                // Vista del reproductor montada de forma persistente mientras hay vídeo activo:
-                // 0 recomposiciones durante el gesto y sin destruir el TextureView al minimizar
                 val targetUrl = activeVideoUrl
                 if (targetUrl != null) {
                     Box(
@@ -713,7 +713,9 @@ fun NewPipeApp(
                                 exoPlayer.pause()
                                 onPlayPopup(info)
                             },
-                            onShare = onShare
+                            onShare = onShare,
+                            selectedAudioTrack = selectedAudioTrack,
+                            onSelectAudioTrack = { selectedAudioTrack = it }
                         )
                     }
                 }
