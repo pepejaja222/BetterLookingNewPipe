@@ -11,6 +11,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
@@ -31,6 +33,9 @@ object YouTubeAccountService {
     private const val YT_PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     private const val YT_CREATE_PLAYLIST_ENDPOINT = "https://www.youtube.com/youtubei/v1/playlist/create?prettyPrint=false"
 
+    // Filtro de búsqueda de YouTube para vídeos cortos (< 4 min)
+    private const val YT_SHORTS_SEARCH_PARAMS = "EgIYAQ%3D%3D"
+
     private const val WEB_USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -47,9 +52,9 @@ object YouTubeAccountService {
     val sharedHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -60,9 +65,13 @@ object YouTubeAccountService {
     @Volatile
     private var shortsContinuationToken: String? = null
 
+    @Volatile
+    private var cachedVisitorData: String? = null
+
     fun resetContinuations() {
         homeContinuationToken = null
         shortsContinuationToken = null
+        cachedVisitorData = null
     }
 
     fun isAccountActive(context: Context): Boolean {
@@ -78,30 +87,62 @@ object YouTubeAccountService {
             ?.takeIf { it.isNotBlank() }
     }
 
-    private fun buildSapisidHash(cookies: String): String? {
-        val sapisid = extractCookieValue(cookies, "SAPISID")
-            ?: extractCookieValue(cookies, "__Secure-3PAPISID")
-            ?: extractCookieValue(cookies, "__Secure-1PAPISID")
-            ?: return null
+    private fun sha1Hex(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
 
+    private fun buildAuthorizationHeader(cookies: String): String? {
         val timestamp = System.currentTimeMillis() / 1000L
-        val raw = "$timestamp $sapisid $YT_ORIGIN"
-        val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
-        val hex = digest.joinToString("") { "%02x".format(it) }
-        return "SAPISIDHASH ${timestamp}_$hex"
+        val parts = mutableListOf<String>()
+
+        val sapisid = extractCookieValue(cookies, "SAPISID")
+        val p1 = extractCookieValue(cookies, "__Secure-1PAPISID")
+        val p3 = extractCookieValue(cookies, "__Secure-3PAPISID")
+
+        val baseSid = sapisid ?: p3 ?: p1 ?: return null
+        parts.add("SAPISIDHASH ${timestamp}_${sha1Hex("$timestamp $baseSid $YT_ORIGIN")}")
+        if (p1 != null) {
+            parts.add("SAPISID1PHASH ${timestamp}_${sha1Hex("$timestamp $p1 $YT_ORIGIN")}")
+        }
+        if (p3 != null) {
+            parts.add("SAPISID3PHASH ${timestamp}_${sha1Hex("$timestamp $p3 $YT_ORIGIN")}")
+        }
+        return parts.joinToString(" ")
+    }
+
+    private fun buildAcceptLanguageHeader(context: Context): String {
+        val lang = AppPreferences.getContentLanguage(context).trim().lowercase(Locale.ROOT).ifBlank { "es" }
+        val country = AppPreferences.getContentCountry(context).trim().uppercase(Locale.ROOT).ifBlank { "ES" }
+        return if (lang == "en") {
+            "en-$country,en;q=0.9"
+        } else {
+            "$lang-$country,$lang;q=0.9,en;q=0.4"
+        }
     }
 
     private fun buildClientContext(context: Context): JSONObject {
-        val lang = AppPreferences.getContentLanguage(context)
-        val country = AppPreferences.getContentCountry(context)
-        return JSONObject().put(
-            "client",
-            JSONObject()
-                .put("clientName", "WEB")
-                .put("clientVersion", YT_CLIENT_VERSION)
-                .put("hl", lang)
-                .put("gl", country)
-        )
+        val lang = AppPreferences.getContentLanguage(context).trim().lowercase(Locale.ROOT).ifBlank { "es" }
+        val country = AppPreferences.getContentCountry(context).trim().uppercase(Locale.ROOT).ifBlank { "ES" }
+        val tz = TimeZone.getDefault()
+        val utcOffsetMinutes = tz.getOffset(System.currentTimeMillis()) / 60_000
+
+        val clientObj = JSONObject()
+            .put("clientName", "WEB")
+            .put("clientVersion", YT_CLIENT_VERSION)
+            .put("hl", lang)
+            .put("gl", country)
+            .put("timeZone", tz.id)
+            .put("utcOffsetMinutes", utcOffsetMinutes)
+            .put("userAgent", WEB_USER_AGENT)
+            .put("browserName", "Chrome")
+            .put("clientFormFactor", "UNKNOWN_FORM_FACTOR")
+
+        cachedVisitorData?.takeIf { it.isNotBlank() }?.let {
+            clientObj.put("visitorData", it)
+        }
+
+        return JSONObject().put("client", clientObj)
     }
 
     private fun postYouTubeApi(
@@ -122,24 +163,37 @@ object YouTubeAccountService {
                 .url(endpoint)
                 .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .header("User-Agent", WEB_USER_AGENT)
+                .header("Accept-Language", buildAcceptLanguageHeader(context))
                 .header("Origin", YT_ORIGIN)
                 .header("X-Origin", YT_ORIGIN)
                 .header("Referer", "$YT_ORIGIN/")
                 .header("X-YouTube-Client-Name", "1")
                 .header("X-YouTube-Client-Version", YT_CLIENT_VERSION)
 
+            cachedVisitorData?.takeIf { it.isNotBlank() }?.let {
+                reqBuilder.header("X-Goog-Visitor-Id", it)
+            }
+
             if (hasCookies && account != null) {
                 reqBuilder.header("Cookie", account.cookies)
                 reqBuilder.header("X-Goog-AuthUser", "0")
-                buildSapisidHash(account.cookies)?.let { auth ->
+                buildAuthorizationHeader(account.cookies)?.let { auth ->
                     reqBuilder.header("Authorization", auth)
                 }
+            } else {
+                val lang = AppPreferences.getContentLanguage(context).ifBlank { "es" }
+                val country = AppPreferences.getContentCountry(context).ifBlank { "ES" }
+                reqBuilder.header("Cookie", "PREF=hl=$lang&gl=$country")
             }
 
             sharedHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val text = resp.body?.string().orEmpty()
-                if (text.isBlank()) null else JSONObject(text)
+                if (text.isBlank()) return@use null
+                val json = JSONObject(text)
+                val visitor = json.optJSONObject("responseContext")?.optString("visitorData").orEmpty()
+                if (visitor.isNotBlank()) cachedVisitorData = visitor
+                json
             }
         }.getOrNull()
     }
@@ -210,7 +264,7 @@ object YouTubeAccountService {
                 .url(channelUrl)
                 .get()
                 .header("User-Agent", WEB_USER_AGENT)
-                .header("Accept-Language", "es-ES,es;q=0.9,en;q=0.8")
+                .header("Accept-Language", buildAcceptLanguageHeader(context))
                 .build()
             sharedHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use ""
@@ -252,6 +306,7 @@ object YouTubeAccountService {
                 .url(finalUrl)
                 .get()
                 .header("User-Agent", WEB_USER_AGENT)
+                .header("Accept-Language", buildAcceptLanguageHeader(context))
                 .header("Origin", YT_ORIGIN)
                 .header("Referer", "$YT_ORIGIN/watch?v=$videoId")
                 .header("Cookie", account.cookies)
@@ -316,7 +371,24 @@ object YouTubeAccountService {
             .distinctBy { it.url }
     }
 
-    // --- 2. SHORTS RÁPIDOS Y FIABLES (CUENTA GOOGLE + RESPALDO PÚBLICO) ---
+    private fun localizedShortQueries(context: Context): List<String> {
+        return when (AppPreferences.getContentLanguage(context).lowercase(Locale.ROOT)) {
+            "en" -> listOf("youtube shorts viral", "shorts funny", "shorts tech", "shorts facts", "shorts gaming")
+            "pt" -> listOf("shorts brasil", "shorts humor", "shorts curiosidades", "shorts tecnologia")
+            "fr" -> listOf("shorts france", "shorts humour", "shorts insolite", "shorts tech")
+            "de" -> listOf("shorts deutsch", "shorts fakten", "shorts lustig", "shorts technik")
+            else -> listOf(
+                "shorts español",
+                "shorts curiosidades",
+                "shorts humor español",
+                "shorts tecnologia español",
+                "shorts ciencia español",
+                "shorts videojuegos español"
+            )
+        }
+    }
+
+    // --- 2. SHORTS RÁPIDOS Y FIABLES (CUENTA GOOGLE + RESPALDO PÚBLICO EN TU IDIOMA) ---
     suspend fun fetchShortsFast(context: Context, pageIndex: Int = 0): List<VideoItem> =
         withContext(Dispatchers.IO) {
             val results = mutableListOf<VideoItem>()
@@ -325,7 +397,6 @@ object YouTubeAccountService {
 
             if (pageIndex == 0) {
                 shortsContinuationToken = null
-                // Extraer los Shorts del Home autenticado (personalizados por tu cuenta)
                 if (isLoggedIn) {
                     val homePayload = JSONObject()
                         .put("context", clientCtx)
@@ -336,22 +407,15 @@ object YouTubeAccountService {
                 }
             }
 
-            // Completar o paginar usando búsqueda Innertube (autenticada si hay cuenta, pública si no)
             if (results.size < 12) {
-                val searchQueries = listOf(
-                    "#shorts",
-                    "shorts español",
-                    "youtube shorts viral",
-                    "shorts curiosidades",
-                    "shorts humor",
-                    "shorts tecnologia"
-                )
+                val searchQueries = localizedShortQueries(context)
                 val searchPayload = JSONObject().put("context", clientCtx)
                 val token = shortsContinuationToken
                 if (pageIndex > 0 && !token.isNullOrBlank()) {
                     searchPayload.put("continuation", token)
                 } else {
                     searchPayload.put("query", searchQueries[pageIndex % searchQueries.size])
+                    searchPayload.put("params", YT_SHORTS_SEARCH_PARAMS)
                 }
 
                 postYouTubeApi(
@@ -402,7 +466,6 @@ object YouTubeAccountService {
             if (!isAccountActive(context)) return@withContext emptyList()
             val discovered = mutableListOf<PlaylistItem>()
 
-            // Consultar tanto FElibrary como FEplaylist_aggregation para no perder ninguna lista
             listOf("FElibrary", "FEplaylist_aggregation").forEach { browseId ->
                 val payload = JSONObject()
                     .put("context", buildClientContext(context))
@@ -414,8 +477,6 @@ object YouTubeAccountService {
 
             val byBrowseId = linkedMapOf<String, PlaylistItem>()
 
-            // Garantizar siempre "Vídeos que me gustan" y "Ver más tarde" al principio,
-            // conservando su miniatura y contador si YouTube los devolvió en FElibrary
             val foundLikes = discovered.firstOrNull { it.remoteBrowseId == "VLLL" }
             byBrowseId["VLLL"] = PlaylistItem(
                 id = -1001L,
