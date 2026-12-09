@@ -503,10 +503,6 @@ fun NewPipeApp(
                                 onPlayBackground = { info ->
                                     exoPlayer.pause()
                                     onPlayBackground(info)
-                                },
-                                onPlayPopup = { info ->
-                                    exoPlayer.pause()
-                                    onPlayPopup(info)
                                 }
                             )
                             "subs" -> SubscriptionsScreen(
