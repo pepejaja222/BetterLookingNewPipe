@@ -2,8 +2,12 @@ package org.schabi.newpipe.ui.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.localization.ContentCountry
+import org.schabi.newpipe.extractor.localization.Localization
 import org.schabi.newpipe.ui.theme.AppColorPalette
 import org.schabi.newpipe.ui.theme.ThemeMode
+import org.schabi.newpipe.util.InfoCache
 import java.util.Locale
 
 enum class FeedRefreshInterval(val label: String, val intervalMillis: Long) {
@@ -60,6 +64,25 @@ object AppPreferences {
             is Boolean -> raw
             is String -> raw.toBooleanStrictOrNull() ?: default
             else -> default
+        }
+    }
+
+    // --- Sincronización real con NewPipeExtractor ---
+    fun syncExtractorLocalization(context: Context) {
+        val lang = getContentLanguage(context).trim().lowercase(Locale.ROOT).ifBlank { "es" }
+        val country = getContentCountry(context).trim().uppercase(Locale.ROOT).ifBlank { "ES" }
+
+        // Sincroniza también las claves nativas de NewPipe para que el extractor no caiga en otra región
+        prefs(context).edit()
+            .putString("content_language", lang)
+            .putString("content_country", country)
+            .apply()
+
+        runCatching {
+            NewPipe.setupLocalization(
+                Localization(lang, country),
+                ContentCountry(country)
+            )
         }
     }
 
@@ -296,14 +319,22 @@ object AppPreferences {
         safeString(context, "content_country_key", "ES")
 
     fun setContentCountry(context: Context, country: String) {
-        prefs(context).edit().putString("content_country_key", country).apply()
+        val normalized = country.trim().uppercase(Locale.ROOT).ifBlank { "ES" }
+        prefs(context).edit().putString("content_country_key", normalized).apply()
+        syncExtractorLocalization(context)
+        runCatching { InfoCache.getInstance().clearCache() }
+        runCatching { NewPipeRepository.clearCache() }
     }
 
     fun getContentLanguage(context: Context): String =
         safeString(context, "content_language_key", "es")
 
     fun setContentLanguage(context: Context, lang: String) {
-        prefs(context).edit().putString("content_language_key", lang).apply()
+        val normalized = lang.trim().lowercase(Locale.ROOT).ifBlank { "es" }
+        prefs(context).edit().putString("content_language_key", normalized).apply()
+        syncExtractorLocalization(context)
+        runCatching { InfoCache.getInstance().clearCache() }
+        runCatching { NewPipeRepository.clearCache() }
     }
 
     // --- Descargas ---
