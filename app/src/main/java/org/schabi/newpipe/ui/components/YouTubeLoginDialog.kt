@@ -29,14 +29,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import org.json.JSONObject
+import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.YouTubeAccountProfile
-
-private const val YOUTUBE_LOGIN_URL =
-    "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fm.youtube.com%2F&hl=es"
+import java.net.URLEncoder
 
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,6 +45,13 @@ fun YouTubeLoginDialog(
     onDismiss: () -> Unit,
     onAccountConnected: (YouTubeAccountProfile) -> Unit
 ) {
+    val context = LocalContext.current
+    val loginUrl = remember {
+        val lang = AppPreferences.getContentLanguage(context).ifBlank { "es" }
+        val encodedLang = URLEncoder.encode(lang, "UTF-8")
+        "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fm.youtube.com%2F&hl=$encodedLang"
+    }
+
     var isLoading by remember { mutableStateOf(true) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var alreadyCaptured by remember { mutableStateOf(false) }
@@ -75,8 +82,9 @@ fun YouTubeLoginDialog(
         return cookieMap.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    fun captureProfileFromWebView(view: WebView?, cookies: String) {
+    fun captureProfileFromWebView(view: WebView?) {
         if (alreadyCaptured) return
+        val freshCookies = collectMergedYouTubeCookies()
         if (view == null) {
             alreadyCaptured = true
             onAccountConnected(
@@ -84,7 +92,7 @@ fun YouTubeLoginDialog(
                     name = "Cuenta de Google",
                     email = "",
                     avatarUrl = "",
-                    cookies = cookies
+                    cookies = freshCookies
                 )
             )
             return
@@ -97,7 +105,7 @@ fun YouTubeLoginDialog(
                     var avatar = img ? (img.src || '') : '';
                     var labelBtn = document.querySelector('button[aria-label*="Cuenta"], button[aria-label*="Account"]');
                     var rawLabel = labelBtn ? (labelBtn.getAttribute('aria-label') || '') : '';
-                    var emailMatch = document.body.innerText.match(/[a-zA-Z0-9._%+-]+@gmail\.com/);
+                    var emailMatch = (document.body && document.body.innerText) ? document.body.innerText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/) : null;
                     var email = emailMatch ? emailMatch[0] : '';
                     return JSON.stringify({ avatar: avatar, label: rawLabel, email: email });
                 } catch (e) {
@@ -109,6 +117,7 @@ fun YouTubeLoginDialog(
         view.evaluateJavascript(jsExtract) { rawResult ->
             if (alreadyCaptured) return@evaluateJavascript
             alreadyCaptured = true
+            val finalCookies = collectMergedYouTubeCookies().ifBlank { freshCookies }
             var avatarUrl = ""
             var parsedName = "Cuenta de Google"
             var parsedEmail = ""
@@ -136,7 +145,7 @@ fun YouTubeLoginDialog(
                     name = parsedName,
                     email = parsedEmail,
                     avatarUrl = avatarUrl,
-                    cookies = cookies
+                    cookies = finalCookies
                 )
             )
         }
@@ -159,10 +168,7 @@ fun YouTubeLoginDialog(
                         }
                     },
                     actions = {
-                        TextButton(onClick = {
-                            val mergedCookies = collectMergedYouTubeCookies()
-                            captureProfileFromWebView(webViewRef, mergedCookies)
-                        }) {
+                        TextButton(onClick = { captureProfileFromWebView(webViewRef) }) {
                             Icon(Icons.Default.Check, contentDescription = null)
                             Text("Listo")
                         }
@@ -186,6 +192,9 @@ fun YouTubeLoginDialog(
                                 settings.domStorageEnabled = true
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
+                                settings.userAgentString = settings.userAgentString
+                                    .replace("; wv", "")
+                                    .replace("Version/4.0 ", "")
 
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -210,22 +219,22 @@ fun YouTubeLoginDialog(
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         isLoading = false
                                         val currentUrl = url.orEmpty()
-                                        if (currentUrl.contains("youtube.com")) {
-                                            val mergedCookies = collectMergedYouTubeCookies()
-                                            if (mergedCookies.contains("SAPISID=") ||
-                                                mergedCookies.contains("__Secure-3PSID=") ||
-                                                mergedCookies.contains("__Secure-3PAPISID=")
+                                        if (!alreadyCaptured && currentUrl.contains("youtube.com")) {
+                                            val previewCookies = collectMergedYouTubeCookies()
+                                            if (previewCookies.contains("SAPISID=") ||
+                                                previewCookies.contains("__Secure-3PSID=") ||
+                                                previewCookies.contains("__Secure-3PAPISID=")
                                             ) {
                                                 view?.postDelayed({
-                                                    captureProfileFromWebView(view, mergedCookies)
-                                                }, 1200L)
+                                                    captureProfileFromWebView(view)
+                                                }, 1500L)
                                             }
                                         }
                                     }
                                 }
 
                                 webViewRef = this
-                                loadUrl(YOUTUBE_LOGIN_URL)
+                                loadUrl(loginUrl)
                             }
                         }
                     )
