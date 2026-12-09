@@ -23,6 +23,8 @@ import org.schabi.newpipe.extractor.channel.ChannelInfo
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
 import org.schabi.newpipe.extractor.comments.CommentsInfo
 import org.schabi.newpipe.extractor.comments.CommentsInfoItem
+import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import org.schabi.newpipe.extractor.stream.StreamType
@@ -50,6 +52,14 @@ data class VideoQualityOption(
     val audioUrl: String? = null
 )
 
+data class AudioTrackOption(
+    val id: String,
+    val label: String,
+    val languageCode: String,
+    val url: String,
+    val isOriginal: Boolean
+)
+
 data class DownloadStreamOption(
     val label: String,
     val extension: String,
@@ -71,7 +81,8 @@ data class VideoDetails(
     val qualities: List<VideoQualityOption>,
     val downloadOptions: List<DownloadStreamOption>,
     val relatedVideos: List<VideoItem>,
-    val rawStreamInfo: StreamInfo
+    val rawStreamInfo: StreamInfo,
+    val audioTracks: List<AudioTrackOption> = emptyList()
 )
 
 data class CommentItem(
@@ -125,7 +136,6 @@ object NewPipeRepository {
     private val avatarPrefetchInFlight = ConcurrentHashMap.newKeySet<String>()
     private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // Pool acotado para evitar saturación de hilos en llamadas bloqueantes de NewPipeExtractor
     private val blockingExecutor = Executors.newFixedThreadPool(8) { runnable ->
         Thread(runnable, "np-extractor").apply { isDaemon = true }
     }
@@ -199,10 +209,6 @@ object NewPipeRepository {
         return ""
     }
 
-    /**
-     * Aplica avatares ya cacheados al instante (0 ms) y precalienta los faltantes en segundo plano
-     * sin bloquear la carga del feed ni saturar la red.
-     */
     internal suspend fun enrichWithChannelAvatars(
         context: Context,
         videos: List<VideoItem>
@@ -235,7 +241,6 @@ object NewPipeRepository {
             }
         }
 
-        // Precalentar hasta 4 canales faltantes en segundo plano para futuras cargas (no bloquea la UI)
         val missingChannels = enriched
             .filter { it.channelAvatarUrl.isBlank() && it.channelUrl.isNotBlank() }
             .map { it.channelUrl }
@@ -296,7 +301,6 @@ object NewPipeRepository {
         runBlockingWithTimeout(6_000L) { fetchStreamInfoCached(videoUrl) }
     }
 
-    // --- AUTOCOMPLETADO NATIVO DE NEWPIPE (RÁPIDO CON CACHÉ) ---
     suspend fun getSearchSuggestions(query: String): List<String> = withContext(Dispatchers.IO) {
         val clean = query.trim()
         if (clean.length < 2) return@withContext emptyList()
@@ -451,6 +455,108 @@ object NewPipeRepository {
         withAutoRetry { fetchStreamInfoCached(videoUrl) }
     }
 
+    /**
+     * Agrupa todas las pistas de audio por idioma/tipo y las ordena priorizando siempre:
+     * 1) Pista Original en el idioma del usuario
+     * 2) Pista Original del vídeo (evita doblajes automáticos en árabe/otros idiomas)
+     * 3) Doblaje en el idioma del usuario
+     * 4) Pista sin metadatos (vídeos estándar de un solo idioma)
+     * 5) Inglés como respaldo y resto de doblajes al final
+     */
+    private fun buildAudioTrackOptions(
+        info: StreamInfo,
+        context: Context?
+    ): List<AudioTrackOption> {
+        val validStreams = info.audioStreams.filter { it.content.isNotBlank() }
+        if (validStreams.isEmpty()) return emptyList()
+
+        val displayLocale = Locale.getDefault()
+        val preferredLang = context
+            ?.let { AppPreferences.getContentLanguage(it).trim().lowercase(Locale.ROOT) }
+            ?.takeIf { it.isNotBlank() }
+            ?: displayLocale.language.lowercase(Locale.ROOT).ifBlank { "es" }
+
+        fun isOriginalStream(stream: AudioStream): Boolean {
+            val name = stream.audioTrackName.orEmpty()
+            return stream.audioTrackType == AudioTrackType.ORIGINAL ||
+                name.contains("original", ignoreCase = true)
+        }
+
+        fun isDescriptiveStream(stream: AudioStream): Boolean {
+            val name = stream.audioTrackName.orEmpty()
+            return stream.audioTrackType == AudioTrackType.DESCRIPTIVE ||
+                name.contains("descriptive", ignoreCase = true) ||
+                name.contains("audiodescrip", ignoreCase = true)
+        }
+
+        fun streamLangCode(stream: AudioStream): String =
+            stream.audioLocale?.language?.trim()?.lowercase(Locale.ROOT).orEmpty()
+
+        fun streamGroupKey(stream: AudioStream): String {
+            val lang = streamLangCode(stream)
+            val orig = isOriginalStream(stream)
+            val desc = isDescriptiveStream(stream)
+            val cleanName = stream.audioTrackName.orEmpty().trim().lowercase(Locale.ROOT)
+            return if (lang.isNotBlank()) {
+                "$lang|$orig|$desc"
+            } else {
+                "nolang|$orig|$desc|$cleanName"
+            }
+        }
+
+        fun buildLabel(stream: AudioStream): String {
+            val orig = isOriginalStream(stream)
+            val desc = isDescriptiveStream(stream)
+            val localeName = stream.audioLocale
+                ?.getDisplayName(displayLocale)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?.replaceFirstChar { ch ->
+                    if (ch.isLowerCase()) ch.titlecase(displayLocale) else ch.toString()
+                }
+            val rawName = stream.audioTrackName.orEmpty().trim()
+            val base = localeName ?: rawName.ifBlank { "Original" }
+
+            return when {
+                orig && !base.contains("original", ignoreCase = true) -> "$base (Original)"
+                desc && !base.contains("descrip", ignoreCase = true) -> "$base (Audiodescripción)"
+                else -> base
+            }
+        }
+
+        fun scoreStream(stream: AudioStream): Double {
+            val lang = streamLangCode(stream)
+            val orig = isOriginalStream(stream)
+            val desc = isDescriptiveStream(stream)
+            val baseScore = when {
+                orig && lang == preferredLang -> 1000.0
+                orig -> 900.0
+                lang == preferredLang && !desc -> 800.0
+                lang.isBlank() && !desc && stream.audioTrackType == null -> 750.0
+                lang == "en" && !desc -> 400.0
+                !desc -> 100.0
+                else -> -200.0
+            }
+            return baseScore + (stream.averageBitrate.coerceAtLeast(0) / 10_000.0)
+        }
+
+        return validStreams
+            .groupBy { streamGroupKey(it) }
+            .values
+            .mapNotNull { group -> group.maxByOrNull { it.averageBitrate } }
+            .sortedByDescending { scoreStream(it) }
+            .map { stream ->
+                AudioTrackOption(
+                    id = streamGroupKey(stream),
+                    label = buildLabel(stream),
+                    languageCode = streamLangCode(stream),
+                    url = stream.content,
+                    isOriginal = isOriginalStream(stream)
+                )
+            }
+            .distinctBy { it.label }
+    }
+
     suspend fun loadVideoDetails(videoUrl: String, context: Context? = null): Result<VideoDetails> =
         withContext(Dispatchers.IO) {
             if (context != null) AppPreferences.syncExtractorLocalization(context)
@@ -461,22 +567,41 @@ object NewPipeRepository {
                 )
                 rememberChannelAvatar(context, info.uploaderUrl.orEmpty(), channelAvatar)
 
-                val bestAudioUrl = info.audioStreams
-                    .filter { it.content.isNotBlank() }
-                    .maxByOrNull { it.averageBitrate }
-                    ?.content
+                val audioTracks = buildAudioTrackOptions(info, context)
+                val bestAudioUrl = audioTracks.firstOrNull()?.url
+                val hasMultiAudio = audioTracks.size > 1
 
                 val qualitiesMap = linkedMapOf<Int, VideoQualityOption>()
                 val downloadOptions = mutableListOf<DownloadStreamOption>()
 
-                // 1) Streams con audio integrado
+                // Si el vídeo tiene múltiples pistas de audio, priorizar videoOnly + pista seleccionada
+                // para que cambiar de idioma funcione en todas las resoluciones (360p..4K)
+                if (hasMultiAudio && bestAudioUrl != null) {
+                    info.videoOnlyStreams
+                        .filter { it.content.isNotBlank() }
+                        .distinctBy { it.resolution }
+                        .sortedByDescending { parseResolution(it.resolution) }
+                        .forEach { stream ->
+                            val resNum = parseResolution(stream.resolution)
+                            val label = if (resNum >= 720) "${stream.resolution} HD" else stream.resolution
+                            qualitiesMap.putIfAbsent(
+                                resNum,
+                                VideoQualityOption(label, stream.content, bestAudioUrl)
+                            )
+                        }
+                }
+
+                // Streams progresivos (video + audio integrado)
                 info.videoStreams
                     .filter { it.content.isNotBlank() }
                     .distinctBy { it.resolution }
                     .sortedByDescending { parseResolution(it.resolution) }
                     .forEach { stream ->
                         val resNum = parseResolution(stream.resolution)
-                        qualitiesMap.putIfAbsent(resNum, VideoQualityOption(stream.resolution, stream.content, null))
+                        qualitiesMap.putIfAbsent(
+                            resNum,
+                            VideoQualityOption(stream.resolution, stream.content, null)
+                        )
                         val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "mp4"
                         downloadOptions.add(
                             DownloadStreamOption(
@@ -488,8 +613,8 @@ object NewPipeRepository {
                         )
                     }
 
-                // 2) Streams HD/FullHD/4K (videoOnly + mejor audio)
-                if (bestAudioUrl != null) {
+                // Streams HD/FullHD/4K (videoOnly + mejor audio elegido) si no se añadieron antes
+                if (!hasMultiAudio && bestAudioUrl != null) {
                     info.videoOnlyStreams
                         .filter { it.content.isNotBlank() }
                         .distinctBy { it.resolution }
@@ -503,26 +628,39 @@ object NewPipeRepository {
                         }
                 }
 
-                // Ordenar todas las calidades juntas de mayor a menor resolución
                 val qualities = qualitiesMap.entries
                     .sortedByDescending { it.key }
                     .map { it.value }
 
-                info.audioStreams
-                    .filter { it.content.isNotBlank() }
-                    .sortedByDescending { it.averageBitrate }
-                    .forEach { stream ->
-                        val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "m4a"
-                        val kbps = if (stream.averageBitrate > 0) "${stream.averageBitrate} kbps" else "Alta calidad"
+                // Descargas de audio ordenadas respetando primero el idioma original/preferido
+                if (hasMultiAudio) {
+                    audioTracks.forEach { track ->
                         downloadOptions.add(
                             DownloadStreamOption(
-                                label = "Audio ${ext.uppercase(Locale.US)} ($kbps)",
-                                extension = ext,
-                                url = stream.content,
+                                label = "Audio · ${track.label}",
+                                extension = "m4a",
+                                url = track.url,
                                 isAudio = true
                             )
                         )
                     }
+                } else {
+                    info.audioStreams
+                        .filter { it.content.isNotBlank() }
+                        .sortedByDescending { it.averageBitrate }
+                        .forEach { stream ->
+                            val ext = stream.format?.suffix?.lowercase(Locale.US) ?: "m4a"
+                            val kbps = if (stream.averageBitrate > 0) "${stream.averageBitrate} kbps" else "Alta calidad"
+                            downloadOptions.add(
+                                DownloadStreamOption(
+                                    label = "Audio ${ext.uppercase(Locale.US)} ($kbps)",
+                                    extension = ext,
+                                    url = stream.content,
+                                    isAudio = true
+                                )
+                            )
+                        }
+                }
 
                 val rawRelated = info.relatedItems
                     .filterIsInstance<StreamInfoItem>()
@@ -543,7 +681,8 @@ object NewPipeRepository {
                     qualities = qualities,
                     downloadOptions = downloadOptions,
                     relatedVideos = filteredRelated,
-                    rawStreamInfo = info
+                    rawStreamInfo = info,
+                    audioTracks = audioTracks
                 )
             }
         }
@@ -699,7 +838,6 @@ object NewPipeRepository {
 
             val batchSize = 5
             val startIdx = pageIndex * batchSize
-            // Fin real de paginación (evita recargar los mismos canales en bucle infinito)
             if (startIdx >= subs.size) {
                 return@runCatching Pair(subs, emptyList())
             }
