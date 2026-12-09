@@ -19,8 +19,12 @@ import coil.annotation.ExperimentalCoilApi
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import coil.request.CachePolicy
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.util.InfoCache
 import java.io.File
 import java.util.Locale
@@ -31,11 +35,17 @@ object MediaCacheManager {
     private const val IMAGE_CACHE_DIR = "compose_image_cache"
     private const val VIDEO_CACHE_DIR = "compose_video_cache"
 
+    private val cacheLock = Any()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var videoSimpleCache: SimpleCache? = null
 
     @Volatile
     private var currentVideoCacheLimitMb: Int = -1
+
+    @Volatile
+    private var lastConfiguredImageCacheMb: Int = -1
 
     private fun imageCacheDir(context: Context): File =
         File(context.cacheDir, IMAGE_CACHE_DIR)
@@ -43,16 +53,25 @@ object MediaCacheManager {
     private fun videoCacheDir(context: Context): File =
         File(context.cacheDir, VIDEO_CACHE_DIR)
 
-    fun applyImageCacheConfig(context: Context) {
+    fun warmUpVideoCacheAsync(context: Context) {
+        val appContext = context.applicationContext
+        backgroundScope.launch {
+            getOrCreateVideoCache(appContext)
+        }
+    }
+
+    fun applyImageCacheConfig(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
         val maxMb = AppPreferences.getImageCacheSizeMb(appContext)
+        if (!force && lastConfiguredImageCacheMb == maxMb) return
+
         val builder = ImageLoader.Builder(appContext)
             .okHttpClient(YouTubeAccountService.sharedHttpClient)
-            .crossfade(true)
+            .crossfade(120)
             .respectCacheHeaders(false)
             .memoryCache {
                 MemoryCache.Builder(appContext)
-                    .maxSizePercent(if (maxMb > 0) 0.25 else 0.05)
+                    .maxSizePercent(if (maxMb > 0) 0.22 else 0.05)
                     .build()
             }
 
@@ -70,36 +89,46 @@ object MediaCacheManager {
         }
 
         Coil.setImageLoader(builder.build())
+        lastConfiguredImageCacheMb = maxMb
     }
 
-    @Synchronized
     fun getOrCreateVideoCache(context: Context): SimpleCache? {
         val appContext = context.applicationContext
         val desiredMb = AppPreferences.getVideoCacheSizeMb(appContext)
 
         if (desiredMb <= 0) {
-            releaseVideoCacheLocked()
+            synchronized(cacheLock) {
+                releaseVideoCacheLocked()
+            }
             return null
         }
 
-        if (videoSimpleCache != null && currentVideoCacheLimitMb == desiredMb) {
-            return videoSimpleCache
+        val existing = videoSimpleCache
+        if (existing != null && currentVideoCacheLimitMb == desiredMb) {
+            return existing
         }
 
-        releaseVideoCacheLocked()
-        val dir = videoCacheDir(appContext).apply { mkdirs() }
-        val maxBytes = desiredMb.toLong() * 1024L * 1024L
-
-        return runCatching {
-            SimpleCache(
-                dir,
-                LeastRecentlyUsedCacheEvictor(maxBytes),
-                StandaloneDatabaseProvider(appContext)
-            ).also {
-                videoSimpleCache = it
-                currentVideoCacheLimitMb = desiredMb
+        synchronized(cacheLock) {
+            val cached = videoSimpleCache
+            if (cached != null && currentVideoCacheLimitMb == desiredMb) {
+                return cached
             }
-        }.getOrNull()
+
+            releaseVideoCacheLocked()
+            val dir = videoCacheDir(appContext).apply { mkdirs() }
+            val maxBytes = desiredMb.toLong() * 1024L * 1024L
+
+            return runCatching {
+                SimpleCache(
+                    dir,
+                    LeastRecentlyUsedCacheEvictor(maxBytes),
+                    StandaloneDatabaseProvider(appContext)
+                ).also {
+                    videoSimpleCache = it
+                    currentVideoCacheLimitMb = desiredMb
+                }
+            }.getOrNull()
+        }
     }
 
     fun buildVideoDataSourceFactory(
@@ -116,12 +145,12 @@ object MediaCacheManager {
     fun createFastExoPlayer(context: Context, isShort: Boolean = false): ExoPlayer {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                if (isShort) 4_000 else 15_000,
-                if (isShort) 25_000 else 60_000,
-                if (isShort) 150 else 350,
-                if (isShort) 350 else 800
+                if (isShort) 2_500 else 10_000,
+                if (isShort) 15_000 else 45_000,
+                if (isShort) 150 else 250,
+                if (isShort) 350 else 600
             )
-            .setBackBuffer(if (isShort) 15_000 else 30_000, true)
+            .setBackBuffer(if (isShort) 5_000 else 20_000, true)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -137,28 +166,29 @@ object MediaCacheManager {
         context: Context,
         upstreamFactory: DataSource.Factory,
         url: String,
-        bytesToCache: Long = 1_800_000L
+        bytesToCache: Long = 1_200_000L
     ) = withContext(Dispatchers.IO) {
         if (url.isBlank() || url.contains(".m3u8", ignoreCase = true)) return@withContext
         val cache = getOrCreateVideoCache(context) ?: return@withContext
-        runCatching {
-            val cacheDataSource = CacheDataSource.Factory()
-                .setCache(cache)
-                .setUpstreamDataSourceFactory(upstreamFactory)
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-                .createDataSource()
+        withTimeoutOrNull(4_500L) {
+            runCatching {
+                val cacheDataSource = CacheDataSource.Factory()
+                    .setCache(cache)
+                    .setUpstreamDataSourceFactory(upstreamFactory)
+                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                    .createDataSource()
 
-            val dataSpec = DataSpec.Builder()
-                .setUri(url)
-                .setPosition(0L)
-                .setLength(bytesToCache)
-                .build()
+                val dataSpec = DataSpec.Builder()
+                    .setUri(url)
+                    .setPosition(0L)
+                    .setLength(bytesToCache)
+                    .build()
 
-            CacheWriter(cacheDataSource, dataSpec, null, null).cache()
+                CacheWriter(cacheDataSource, dataSpec, null, null).cache()
+            }
         }
     }
 
-    @Synchronized
     private fun releaseVideoCacheLocked() {
         runCatching { videoSimpleCache?.release() }
         videoSimpleCache = null
@@ -181,11 +211,11 @@ object MediaCacheManager {
             loader.diskCache?.clear()
         }
         runCatching { imageCacheDir(context).deleteRecursively() }
-        applyImageCacheConfig(context)
+        applyImageCacheConfig(context, force = true)
     }
 
     suspend fun clearVideoCache(context: Context) = withContext(Dispatchers.IO) {
-        synchronized(this@MediaCacheManager) {
+        synchronized(cacheLock) {
             releaseVideoCacheLocked()
         }
         runCatching { videoCacheDir(context).deleteRecursively() }
