@@ -22,9 +22,13 @@ import org.schabi.newpipe.extractor.comments.CommentsInfo
 import org.schabi.newpipe.extractor.comments.CommentsInfoItem
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.local.history.HistoryRecordManager
 import org.schabi.newpipe.local.playlist.LocalPlaylistManager
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 data class VideoItem(
     val title: String,
@@ -110,11 +114,32 @@ data class PlaylistItem(
 
 object NewPipeRepository {
 
+    private const val AVATAR_CACHE_PREFS = "channel_avatar_cache_prefs"
+
     private val streamInfoCache = LruCache<String, StreamInfo>(60)
     private val suggestionCache = LruCache<String, List<String>>(80)
+    private val channelAvatarCache = ConcurrentHashMap<String, String>()
+
+    // Pool dedicado para cortar llamadas bloqueantes de NewPipeExtractor sin colgar las pantallas
+    private val blockingExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "np-extractor").apply { isDaemon = true }
+    }
 
     @Volatile
     private var trendingNextPage: Page? = null
+
+    internal suspend fun <T> runBlockingWithTimeout(
+        timeoutMs: Long,
+        block: () -> T
+    ): T? = withContext(Dispatchers.IO) {
+        val future = blockingExecutor.submit<T?> { runCatching { block() }.getOrNull() }
+        try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {
+            future.cancel(true)
+            null
+        }
+    }
 
     fun clearCache() {
         streamInfoCache.evictAll()
@@ -140,6 +165,97 @@ object NewPipeRepository {
 
     private fun applyShortsPolicy(context: Context, list: List<VideoItem>): List<VideoItem> {
         return if (AppPreferences.areShortsEnabled(context)) list else list.filterNot { isShortVideo(it) }
+    }
+
+    private fun rememberChannelAvatar(context: Context?, channelUrl: String, avatarUrl: String) {
+        val cleanUrl = channelUrl.trim()
+        val cleanAvatar = YouTubeAccountService.normalizeImageUrl(avatarUrl)
+        if (cleanUrl.isBlank() || cleanAvatar.isBlank()) return
+        channelAvatarCache[cleanUrl] = cleanAvatar
+        context?.getSharedPreferences(AVATAR_CACHE_PREFS, Context.MODE_PRIVATE)
+            ?.edit()
+            ?.putString(cleanUrl, cleanAvatar)
+            ?.apply()
+    }
+
+    private fun getCachedChannelAvatar(context: Context, channelUrl: String): String {
+        val cleanUrl = channelUrl.trim()
+        if (cleanUrl.isBlank()) return ""
+        channelAvatarCache[cleanUrl]?.let { if (it.isNotBlank()) return it }
+        val persisted = context.getSharedPreferences(AVATAR_CACHE_PREFS, Context.MODE_PRIVATE)
+            .getString(cleanUrl, "")
+            .orEmpty()
+        if (persisted.isNotBlank()) {
+            channelAvatarCache[cleanUrl] = persisted
+            return persisted
+        }
+        return ""
+    }
+
+    /**
+     * Rellena las fotos de perfil de los canales que llegaron vacías desde Tendencias/Búsqueda
+     * usando caché en memoria/disco + una resolución rápida en paralelo acotada a 1.8 s.
+     */
+    internal suspend fun enrichWithChannelAvatars(
+        context: Context,
+        videos: List<VideoItem>
+    ): List<VideoItem> = withContext(Dispatchers.IO) {
+        if (videos.isEmpty()) return@withContext videos
+
+        // 1. Aprovechar los avatares ya presentes en la lista o en caché local (0 ms)
+        val localSubAvatars = runCatching {
+            NewPipeDatabase.getInstance(context)
+                .subscriptionDAO()
+                .getAll()
+                .blockingFirst(emptyList())
+                .associate { it.url.orEmpty() to YouTubeAccountService.normalizeImageUrl(it.avatarUrl.orEmpty()) }
+        }.getOrDefault(emptyMap())
+
+        val firstPass = videos.map { v ->
+            val current = YouTubeAccountService.normalizeImageUrl(v.channelAvatarUrl)
+            if (current.isNotBlank()) {
+                rememberChannelAvatar(context, v.channelUrl, current)
+                v.copy(channelAvatarUrl = current)
+            } else {
+                val cached = getCachedChannelAvatar(context, v.channelUrl)
+                    .ifBlank { localSubAvatars[v.channelUrl].orEmpty() }
+                if (cached.isNotBlank()) {
+                    rememberChannelAvatar(context, v.channelUrl, cached)
+                    v.copy(channelAvatarUrl = cached)
+                } else {
+                    v
+                }
+            }
+        }
+
+        // 2. Resolver en paralelo hasta 8 canales únicos faltantes (máximo 1.8 s para no frenar el feed)
+        val missingChannels = firstPass
+            .filter { it.channelAvatarUrl.isBlank() && it.channelUrl.isNotBlank() }
+            .map { it.channelUrl }
+            .distinct()
+            .take(8)
+
+        if (missingChannels.isEmpty()) return@withContext firstPass
+
+        val resolved = coroutineScope {
+            missingChannels.map { chUrl ->
+                async {
+                    val avatar = runBlockingWithTimeout(1_800L) {
+                        YouTubeAccountService.fetchChannelAvatarFast(context, chUrl)
+                    }.orEmpty()
+                    if (avatar.isNotBlank()) rememberChannelAvatar(context, chUrl, avatar)
+                    chUrl to avatar
+                }
+            }.awaitAll().toMap()
+        }
+
+        firstPass.map { v ->
+            if (v.channelAvatarUrl.isNotBlank()) v
+            else {
+                val found = resolved[v.channelUrl].orEmpty()
+                if (found.isNotBlank()) v.copy(channelAvatarUrl = found) else v
+            }
+        }
     }
 
     private suspend fun <T> withAutoRetry(
@@ -171,7 +287,7 @@ object NewPipeRepository {
 
     suspend fun prefetchVideoDetails(videoUrl: String) = withContext(Dispatchers.IO) {
         if (videoUrl.isBlank()) return@withContext
-        withTimeoutOrNull(4_500L) { runCatching { fetchStreamInfoCached(videoUrl) } }
+        runBlockingWithTimeout(4_000L) { fetchStreamInfoCached(videoUrl) }
     }
 
     // --- AUTOCOMPLETADO NATIVO DE NEWPIPE (ULTRA RÁPIDO CON CACHÉ) ---
@@ -181,10 +297,8 @@ object NewPipeRepository {
         val cacheKey = clean.lowercase(Locale.ROOT)
         suggestionCache.get(cacheKey)?.let { return@withContext it }
 
-        val suggestions = withTimeoutOrNull(2_000L) {
-            runCatching {
-                ServiceList.YouTube.suggestionExtractor.suggestionList(clean)
-            }.getOrDefault(emptyList())
+        val suggestions = runBlockingWithTimeout(2_000L) {
+            ServiceList.YouTube.suggestionExtractor.suggestionList(clean)
         }.orEmpty()
 
         if (suggestions.isNotEmpty()) suggestionCache.put(cacheKey, suggestions)
@@ -194,17 +308,19 @@ object NewPipeRepository {
     suspend fun loadTrending(resetPage: Boolean = true): Result<List<VideoItem>> =
         withContext(Dispatchers.IO) {
             withAutoRetry {
-                val extractor = ServiceList.YouTube.kioskList.defaultKioskExtractor
-                if (resetPage || trendingNextPage == null) {
-                    extractor.fetchPage()
-                    val page = extractor.initialPage
-                    trendingNextPage = page.nextPage
-                    page.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
-                } else {
-                    val more = extractor.getPage(trendingNextPage)
-                    trendingNextPage = more.nextPage
-                    more.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
-                }
+                runBlockingWithTimeout(6_000L) {
+                    val extractor = ServiceList.YouTube.kioskList.defaultKioskExtractor
+                    if (resetPage || trendingNextPage == null) {
+                        extractor.fetchPage()
+                        val page = extractor.initialPage
+                        trendingNextPage = page.nextPage
+                        page.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
+                    } else {
+                        val more = extractor.getPage(trendingNextPage)
+                        trendingNextPage = more.nextPage
+                        more.items.filterIsInstance<StreamInfoItem>().map { it.toVideoItem() }
+                    }
+                } ?: throw IllegalStateException("Tiempo de espera agotado al cargar tendencias")
             }
         }
 
@@ -214,27 +330,34 @@ object NewPipeRepository {
         existingUrls: Set<String>
     ): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         runCatching {
-            if (!AppPreferences.isPersonalizedFeedEnabled(context)) {
-                return@runCatching loadTrending(resetPage = pageIndex == 0)
+            val rawVideos = if (!AppPreferences.isPersonalizedFeedEnabled(context)) {
+                loadTrending(resetPage = pageIndex == 0)
                     .getOrDefault(emptyList())
                     .filterNot { isShortVideo(it) || it.url in existingUrls }
                     .distinctBy { it.url }
+            } else {
+                var result: List<VideoItem> = emptyList()
+                if (YouTubeAccountService.isAccountActive(context)) {
+                    val googleRecs = withTimeoutOrNull(5_500L) {
+                        YouTubeAccountService.fetchAccountHomeRecommendations(context, pageIndex)
+                    }.orEmpty()
+                        .filterNot { isShortVideo(it) || it.url in existingUrls }
+                        .distinctBy { it.url }
+                    if (googleRecs.size >= 4) {
+                        result = googleRecs
+                    }
+                }
+                if (result.isEmpty()) {
+                    result = LocalRecommendationEngine.generatePersonalizedPage(
+                        context = context,
+                        pageIndex = pageIndex,
+                        existingUrls = existingUrls
+                    )
+                }
+                result
             }
 
-            if (YouTubeAccountService.isAccountActive(context)) {
-                val googleRecs = withTimeoutOrNull(5_000L) {
-                    YouTubeAccountService.fetchAccountHomeRecommendations(context, pageIndex)
-                }.orEmpty()
-                    .filterNot { isShortVideo(it) || it.url in existingUrls }
-                    .distinctBy { it.url }
-                if (googleRecs.size >= 6) return@runCatching googleRecs
-            }
-
-            LocalRecommendationEngine.generatePersonalizedPage(
-                context = context,
-                pageIndex = pageIndex,
-                existingUrls = existingUrls
-            )
+            enrichWithChannelAvatars(context, rawVideos)
         }
     }
 
@@ -249,19 +372,18 @@ object NewPipeRepository {
 
             val collected = coroutineScope {
                 val fastDeferred = async {
-                    withTimeoutOrNull(4_500L) {
+                    withTimeoutOrNull(5_000L) {
                         YouTubeAccountService.fetchShortsFast(context, pageIndex)
                     }.orEmpty()
                 }
                 val localAlgoDeferred = async {
                     if (personalized && !isGoogle) {
-                        withTimeoutOrNull(4_500L) {
+                        withTimeoutOrNull(5_000L) {
                             LocalRecommendationEngine.generatePersonalizedShortsPage(context, pageIndex, existingUrls)
                         }.orEmpty()
                     } else emptyList()
                 }
 
-                // Priorizar algoritmo local en modo local, o secuencia de cuenta en modo Google
                 if (personalized && !isGoogle) {
                     localAlgoDeferred.await() + fastDeferred.await()
                 } else {
@@ -269,10 +391,25 @@ object NewPipeRepository {
                 }
             }
 
-            collected
+            var filtered = collected
                 .filter { it.url.isNotBlank() }
                 .distinctBy { it.url }
                 .filterNot { it.url in existingUrls }
+
+            // Respaldo garantizado para que Shorts nunca se quede vacío
+            if (filtered.size < 4) {
+                val fallback = LocalRecommendationEngine.generatePersonalizedShortsPage(
+                    context = context,
+                    pageIndex = pageIndex,
+                    existingUrls = existingUrls
+                )
+                filtered = (filtered + fallback)
+                    .filter { it.url.isNotBlank() }
+                    .distinctBy { it.url }
+                    .filterNot { it.url in existingUrls }
+            }
+
+            filtered
         }
     }
 
@@ -280,12 +417,16 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             if (context != null) LocalRecommendationEngine.recordSearchTopic(context, query)
             withAutoRetry {
-                val extractor = ServiceList.YouTube.getSearchExtractor(query)
-                extractor.fetchPage()
-                val raw = extractor.initialPage.items
-                    .filterIsInstance<StreamInfoItem>()
-                    .map { it.toVideoItem() }
-                if (context != null) applyShortsPolicy(context, raw) else raw
+                val raw = runBlockingWithTimeout(6_000L) {
+                    val extractor = ServiceList.YouTube.getSearchExtractor(query)
+                    extractor.fetchPage()
+                    extractor.initialPage.items
+                        .filterIsInstance<StreamInfoItem>()
+                        .map { it.toVideoItem() }
+                } ?: throw IllegalStateException("Tiempo de espera agotado en la búsqueda")
+
+                val filtered = if (context != null) applyShortsPolicy(context, raw) else raw
+                if (context != null) enrichWithChannelAvatars(context, filtered) else filtered
             }
         }
 
@@ -297,6 +438,11 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             withAutoRetry {
                 val info = fetchStreamInfoCached(videoUrl)
+                val channelAvatar = YouTubeAccountService.normalizeImageUrl(
+                    info.uploaderAvatars.lastOrNull()?.url.orEmpty()
+                )
+                rememberChannelAvatar(context, info.uploaderUrl.orEmpty(), channelAvatar)
+
                 val bestAudioUrl = info.audioStreams
                     .filter { it.content.isNotBlank() }
                     .maxByOrNull { it.averageBitrate }
@@ -360,12 +506,12 @@ object NewPipeRepository {
                     title = info.name ?: "Sin título",
                     channelName = info.uploaderName ?: "Canal desconocido",
                     channelUrl = info.uploaderUrl.orEmpty(),
-                    channelAvatarUrl = info.uploaderAvatars.lastOrNull()?.url.orEmpty(),
+                    channelAvatarUrl = channelAvatar,
                     viewsText = formatViews(info.viewCount),
                     likesText = formatCount(info.likeCount),
                     uploadDate = info.textualUploadDate.orEmpty(),
                     description = cleanHtml(info.description?.content),
-                    thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
+                    thumbnailUrl = YouTubeAccountService.normalizeImageUrl(info.thumbnails.lastOrNull()?.url.orEmpty()),
                     url = info.url ?: videoUrl,
                     qualities = qualities,
                     downloadOptions = downloadOptions,
@@ -461,7 +607,9 @@ object NewPipeRepository {
         withContext(Dispatchers.IO) {
             withAutoRetry {
                 val info = ChannelInfo.getInfo(ServiceList.YouTube, channelUrl)
-                val avatar = info.avatars.lastOrNull()?.url.orEmpty()
+                val avatar = YouTubeAccountService.normalizeImageUrl(info.avatars.lastOrNull()?.url.orEmpty())
+                rememberChannelAvatar(context, info.url ?: channelUrl, avatar)
+
                 val rawVideos = info.tabs.firstOrNull()?.let { firstTab ->
                     runCatching {
                         ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
@@ -476,7 +624,7 @@ object NewPipeRepository {
                     name = info.name ?: "Canal",
                     url = info.url ?: channelUrl,
                     avatarUrl = avatar,
-                    bannerUrl = info.banners.lastOrNull()?.url.orEmpty(),
+                    bannerUrl = YouTubeAccountService.normalizeImageUrl(info.banners.lastOrNull()?.url.orEmpty()),
                     subscribersText = formatSubscribers(info.subscriberCount),
                     description = cleanHtml(info.description),
                     videos = videos
@@ -489,16 +637,22 @@ object NewPipeRepository {
             runCatching {
                 val dao = NewPipeDatabase.getInstance(context).subscriptionDAO()
                 val localSubs = dao.getAll().blockingFirst(emptyList()).map { entity ->
+                    val avatar = YouTubeAccountService.normalizeImageUrl(entity.avatarUrl.orEmpty())
+                    rememberChannelAvatar(context, entity.url.orEmpty(), avatar)
                     SubscriptionItem(
                         serviceId = entity.serviceId,
                         name = entity.name ?: "Canal",
                         url = entity.url.orEmpty(),
-                        avatarUrl = entity.avatarUrl.orEmpty(),
+                        avatarUrl = avatar,
                         subscribersText = formatSubscribers(entity.subscriberCount ?: -1L)
                     )
                 }
                 val remoteSubs = if (YouTubeAccountService.isAccountActive(context)) {
-                    YouTubeAccountService.fetchAccountSubscriptions(context)
+                    withTimeoutOrNull(4_500L) {
+                        YouTubeAccountService.fetchAccountSubscriptions(context)
+                    }.orEmpty().also { list ->
+                        list.forEach { rememberChannelAvatar(context, it.url, it.avatarUrl) }
+                    }
                 } else emptyList()
 
                 (remoteSubs + localSubs).distinctBy { it.url }
@@ -520,22 +674,22 @@ object NewPipeRepository {
                 subs[(startIdx + offset) % subs.size]
             }
 
-            // Carga en paralelo (antes era secuencial y tardaba 10+ segundos)
             val feedVideos = coroutineScope {
                 batch.filter { it.url.isNotBlank() }.map { sub ->
                     async {
-                        withTimeoutOrNull(4_000L) {
-                            runCatching {
-                                val info = ChannelInfo.getInfo(ServiceList.YouTube, sub.url)
-                                val chAvatar = info.avatars.lastOrNull()?.url.orEmpty().ifBlank { sub.avatarUrl }
-                                val tab = info.tabs.firstOrNull() ?: return@runCatching emptyList()
-                                ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
-                                    .relatedItems
-                                    .filterIsInstance<StreamInfoItem>()
-                                    .map { it.toVideoItem(fallbackAvatar = chAvatar) }
-                                    .filterNot { it.url in existingUrls }
-                                    .take(5)
-                            }.getOrDefault(emptyList())
+                        runBlockingWithTimeout(4_000L) {
+                            val info = ChannelInfo.getInfo(ServiceList.YouTube, sub.url)
+                            val chAvatar = YouTubeAccountService.normalizeImageUrl(
+                                info.avatars.lastOrNull()?.url.orEmpty().ifBlank { sub.avatarUrl }
+                            )
+                            rememberChannelAvatar(context, sub.url, chAvatar)
+                            val tab = info.tabs.firstOrNull() ?: return@runBlockingWithTimeout emptyList()
+                            ChannelTabInfo.getInfo(ServiceList.YouTube, tab)
+                                .relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .map { it.toVideoItem(fallbackAvatar = chAvatar) }
+                                .filterNot { it.url in existingUrls }
+                                .take(5)
                         }.orEmpty()
                     }
                 }.awaitAll().flatten()
@@ -555,7 +709,9 @@ object NewPipeRepository {
             if (localMatch) return@withContext true
 
             if (YouTubeAccountService.isAccountActive(context)) {
-                return@withContext YouTubeAccountService.fetchAccountSubscriptions(context).any { it.url == channelUrl }
+                return@withContext withTimeoutOrNull(3_500L) {
+                    YouTubeAccountService.fetchAccountSubscriptions(context).any { it.url == channelUrl }
+                } ?: false
             }
             false
         }
@@ -590,7 +746,6 @@ object NewPipeRepository {
         }
     }
 
-    // Historial sincronizado: mezcla cuenta Google + local
     suspend fun getHistory(context: Context): Result<List<VideoItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val local = NewPipeDatabase.getInstance(context)
@@ -603,7 +758,6 @@ object NewPipeRepository {
         }
     }
 
-    // Listas sincronizadas: cuenta Google (Likes, Ver más tarde, Playlists) + locales con miniatura y contador
     suspend fun getPlaylists(context: Context): Result<List<PlaylistItem>> = withContext(Dispatchers.IO) {
         runCatching {
             val db = NewPipeDatabase.getInstance(context)
@@ -611,7 +765,9 @@ object NewPipeRepository {
                 val streams = runCatching {
                     db.playlistStreamDAO().getOrderedStreamsOf(entity.uid).blockingFirst(mutableListOf())
                 }.getOrDefault(emptyList())
-                val firstThumb = streams.firstOrNull()?.toStreamInfoItem()?.thumbnails?.lastOrNull()?.url.orEmpty()
+                val firstThumb = YouTubeAccountService.normalizeImageUrl(
+                    streams.firstOrNull()?.toStreamInfoItem()?.thumbnails?.lastOrNull()?.url.orEmpty()
+                )
                 PlaylistItem(
                     id = entity.uid,
                     name = entity.name ?: "Lista sin nombre",
@@ -621,7 +777,7 @@ object NewPipeRepository {
                 )
             }
             val remote = if (YouTubeAccountService.isAccountActive(context)) {
-                withTimeoutOrNull(4_500L) { YouTubeAccountService.fetchAccountPlaylists(context) }.orEmpty()
+                withTimeoutOrNull(5_000L) { YouTubeAccountService.fetchAccountPlaylists(context) }.orEmpty()
             } else emptyList()
 
             remote + local
@@ -647,22 +803,26 @@ object NewPipeRepository {
     private fun CommentsInfoItem.toCommentItem(fallbackKey: String): CommentItem = CommentItem(
         id = "${commentId.ifBlank { fallbackKey }}_${(uploaderName ?: "u").hashCode()}",
         author = uploaderName ?: "Usuario",
-        avatarUrl = uploaderAvatars.lastOrNull()?.url.orEmpty(),
+        avatarUrl = YouTubeAccountService.normalizeImageUrl(uploaderAvatars.lastOrNull()?.url.orEmpty()),
         text = cleanHtml(commentText?.content),
         likesText = formatCount(likeCount.toLong()),
         dateText = textualUploadDate.orEmpty()
     )
 
     private fun StreamInfoItem.toVideoItem(fallbackAvatar: String = ""): VideoItem {
-        val bestThumb = thumbnails.firstOrNull { it.width in 320..640 }?.url
-            ?: thumbnails.lastOrNull()?.url.orEmpty()
-        val avatar = uploaderAvatars.lastOrNull()?.url.orEmpty().ifBlank { fallbackAvatar }
+        val bestThumb = YouTubeAccountService.normalizeImageUrl(
+            thumbnails.firstOrNull { it.width in 320..640 }?.url
+                ?: thumbnails.lastOrNull()?.url.orEmpty()
+        )
+        val avatar = YouTubeAccountService.normalizeImageUrl(
+            uploaderAvatars.lastOrNull()?.url.orEmpty().ifBlank { fallbackAvatar }
+        )
         return VideoItem(
             title = name ?: "Sin título",
             channel = uploaderName ?: "Canal desconocido",
             channelUrl = uploaderUrl.orEmpty(),
             views = formatViews(viewCount),
-            duration = formatDuration(duration),
+            duration = formatDuration(duration, streamType),
             thumbnailUrl = bestThumb,
             url = url.orEmpty(),
             channelAvatarUrl = avatar
@@ -681,10 +841,10 @@ object NewPipeRepository {
         }
     }
 
-    private fun formatDuration(seconds: Long, streamType: org.schabi.newpipe.extractor.stream.StreamType? = null): String {
-        if (streamType == org.schabi.newpipe.extractor.stream.StreamType.LIVE_STREAM ||
-            streamType == org.schabi.newpipe.extractor.stream.StreamType.AUDIO_LIVE_STREAM
-        ) return "EN VIVO"
+    private fun formatDuration(seconds: Long, streamType: StreamType? = null): String {
+        if (streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM) {
+            return "EN VIVO"
+        }
         if (seconds <= 0) return ""
         val h = seconds / 3600
         val m = (seconds % 3600) / 60
@@ -692,6 +852,7 @@ object NewPipeRepository {
         return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s)
         else String.format(Locale.US, "%02d:%02d", m, s)
     }
+
     private fun formatViews(views: Long): String = when {
         views < 0 -> ""
         views >= 1_000_000 -> String.format(Locale.US, "%.1fM vistas", views / 1_000_000.0)
