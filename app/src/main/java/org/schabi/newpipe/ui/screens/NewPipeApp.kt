@@ -75,8 +75,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.ExoPlayer
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import org.schabi.newpipe.NewMainActivity
@@ -85,6 +83,7 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.DownloadBottomSheet
 import org.schabi.newpipe.ui.components.VideoOptionsBottomSheet
 import org.schabi.newpipe.ui.data.AppPreferences
+import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
 import org.schabi.newpipe.ui.data.VideoItem
@@ -116,7 +115,7 @@ fun NewPipeApp(
     isFullscreen: Boolean,
     onSetFullscreen: (Boolean) -> Unit,
     onPlayBackground: (StreamInfo) -> Unit,
-    onPlayPopup: (StreamInfo) -> Unit,
+    onPlayPopup: (StreamInfo) -> Unit = {},
     onShare: (String, String) -> Unit
 ) {
     val context = LocalContext.current
@@ -124,12 +123,25 @@ fun NewPipeApp(
     val density = LocalDensity.current
     val screenHeightPx = with(density) { LocalConfiguration.current.screenHeightDp.dp.toPx() }.coerceAtLeast(1f)
 
+    LaunchedEffect(Unit) {
+        MediaCacheManager.applyImageCacheConfig(context)
+    }
+
     var themeMode by remember { mutableStateOf(AppPreferences.getThemeMode(context)) }
     var dynamicColor by remember { mutableStateOf(AppPreferences.isDynamicColorEnabled(context)) }
     var colorPalette by remember { mutableStateOf(AppPreferences.getColorPalette(context)) }
     var preferredQuality by remember { mutableStateOf(AppPreferences.getPreferredQuality(context)) }
     var shortsEnabled by remember { mutableStateOf(AppPreferences.areShortsEnabled(context)) }
     var shortsTabVisible by remember { mutableStateOf(AppPreferences.isShortsTabVisible(context)) }
+    var accountRevision by remember { mutableIntStateOf(0) }
+
+    val accountAvatarUrl = remember(accountRevision) {
+        if (AppPreferences.isYouTubeAccountLoggedIn(context)) {
+            AppPreferences.getYouTubeAccountAvatarUrl(context)
+        } else {
+            ""
+        }
+    }
 
     // Estados persistentes de las pestañas
     val homeFeedState = remember { PersistentFeedState() }
@@ -137,13 +149,9 @@ fun NewPipeApp(
     val subsFeedState = remember { PersistentSubscriptionsState() }
 
     val exoPlayer = remember(context) {
-        val fastLoadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(12_000, 45_000, 600, 1_200)
-            .build()
-        ExoPlayer.Builder(context)
-            .setLoadControl(fastLoadControl)
-            .build()
-            .apply { playWhenReady = true }
+        MediaCacheManager.createFastExoPlayer(context, isShort = false).apply {
+            playWhenReady = true
+        }
     }
 
     var isPlaying by remember { mutableStateOf(false) }
@@ -470,8 +478,26 @@ fun NewPipeApp(
                                 navTabs.forEach { tab ->
                                     NavigationBarItem(
                                         selected = selectedTabId == tab.id,
-                                        onClick = { selectedTabId = tab.id },
-                                        icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                        onClick = {
+                                            if (tab.id == "home" && selectedTabId == "home") {
+                                                scope.launch { homeFeedState.gridState.animateScrollToItem(0) }
+                                            }
+                                            selectedTabId = tab.id
+                                        },
+                                        icon = {
+                                            if (tab.id == "you" && accountAvatarUrl.isNotBlank()) {
+                                                AsyncImage(
+                                                    model = accountAvatarUrl,
+                                                    contentDescription = tab.label,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier
+                                                        .size(24.dp)
+                                                        .clip(CircleShape)
+                                                )
+                                            } else {
+                                                Icon(tab.icon, contentDescription = tab.label)
+                                            }
+                                        },
                                         label = { Text(tab.label) }
                                     )
                                 }
@@ -559,6 +585,7 @@ fun NewPipeApp(
                                 AppPreferences.setShortsTabVisible(context, visible)
                             },
                             onAccountChanged = {
+                                accountRevision += 1
                                 NewPipeRepository.clearCache()
                                 homeFeedState.videos = emptyList()
                                 homeFeedState.pageIndex = 0
