@@ -1,18 +1,19 @@
 package org.schabi.newpipe.ui.data
 
 import android.content.Context
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.schabi.newpipe.NewPipeDatabase
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.channel.ChannelInfo
 import org.schabi.newpipe.extractor.channel.tabs.ChannelTabInfo
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.schabi.newpipe.extractor.stream.StreamType
 import java.util.Locale
 import kotlin.math.exp
 import kotlin.random.Random
@@ -200,9 +201,9 @@ object LocalRecommendationEngine {
         }
 
         val candidates = coroutineScope {
-            val tasks = mutableListOf<kotlinx.coroutines.Deferred<List<Pair<VideoItem, Double>>>>()
+            val tasks = mutableListOf<Deferred<List<Pair<VideoItem, Double>>>>()
 
-            // A) Top 2 canales por afinidad en paralelo (timeout 3.5s c/u)
+            // A) Top 2 canales por afinidad con timeout real no bloqueante (3.5 s)
             val rankedChannels = profile.channelWeights.entries
                 .sortedByDescending { it.value }
                 .mapNotNull { entry -> profile.channelUrls[entry.key]?.let { it to entry.value } }
@@ -213,61 +214,57 @@ object LocalRecommendationEngine {
                 (0 until minOf(2, rankedChannels.size)).forEach { offset ->
                     val (chUrl, affinity) = rankedChannels[(start + offset) % rankedChannels.size]
                     tasks += async {
-                        withTimeoutOrNull(3_500L) {
-                            runCatching {
-                                val info = ChannelInfo.getInfo(ServiceList.YouTube, chUrl)
-                                val chAvatar = info.avatars.lastOrNull()?.url.orEmpty()
-                                val firstTab = info.tabs.firstOrNull() ?: return@runCatching emptyList()
-                                ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
-                                    .relatedItems
-                                    .filterIsInstance<StreamInfoItem>()
-                                    .map { it.toVideoItem(fallbackAvatar = chAvatar) }
-                                    .filter(::isValid)
-                                    .take(5)
-                                    .mapIndexed { idx, v -> v to (affinity + (5 - idx) * 0.45 + 2.0) }
-                            }.getOrDefault(emptyList())
+                        NewPipeRepository.runBlockingWithTimeout(3_500L) {
+                            val info = ChannelInfo.getInfo(ServiceList.YouTube, chUrl)
+                            val chAvatar = YouTubeAccountService.normalizeImageUrl(
+                                info.avatars.lastOrNull()?.url.orEmpty()
+                            )
+                            val firstTab = info.tabs.firstOrNull() ?: return@runBlockingWithTimeout emptyList()
+                            ChannelTabInfo.getInfo(ServiceList.YouTube, firstTab)
+                                .relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .map { it.toVideoItem(fallbackAvatar = chAvatar) }
+                                .filter(::isValid)
+                                .take(5)
+                                .mapIndexed { idx, v -> v to (affinity + (5 - idx) * 0.45 + 2.0) }
                         }.orEmpty()
                     }
                 }
             }
 
-            // B) 2 vídeos semilla en paralelo (timeout 3.5s c/u)
+            // B) 2 vídeos semilla con timeout real no bloqueante (3.5 s)
             if (profile.seedVideoUrls.isNotEmpty()) {
                 val start = (pageIndex * 2) % profile.seedVideoUrls.size
                 (0 until minOf(2, profile.seedVideoUrls.size)).forEach { offset ->
                     val seedUrl = profile.seedVideoUrls[(start + offset) % profile.seedVideoUrls.size]
                     tasks += async {
-                        withTimeoutOrNull(3_500L) {
-                            runCatching {
-                                val info = StreamInfo.getInfo(ServiceList.YouTube, seedUrl)
-                                info.relatedItems
-                                    .filterIsInstance<StreamInfoItem>()
-                                    .map { it.toVideoItem() }
-                                    .filter(::isValid)
-                                    .take(6)
-                                    .map { v -> v to (scoreVideo(v, profile) + 1.8) }
-                            }.getOrDefault(emptyList())
+                        NewPipeRepository.runBlockingWithTimeout(3_500L) {
+                            val info = StreamInfo.getInfo(ServiceList.YouTube, seedUrl)
+                            info.relatedItems
+                                .filterIsInstance<StreamInfoItem>()
+                                .map { it.toVideoItem() }
+                                .filter(::isValid)
+                                .take(6)
+                                .map { v -> v to (scoreVideo(v, profile) + 1.8) }
                         }.orEmpty()
                     }
                 }
             }
 
-            // C) Descubrimiento por temática en paralelo (timeout 3.5s)
+            // C) Descubrimiento por temática con timeout real no bloqueante (3.5 s)
             val queries = buildDiscoveryQueries(profile)
             if (queries.isNotEmpty()) {
                 val query = queries[pageIndex % queries.size]
                 tasks += async {
-                    withTimeoutOrNull(3_500L) {
-                        runCatching {
-                            val extractor = ServiceList.YouTube.getSearchExtractor(query)
-                            extractor.fetchPage()
-                            extractor.initialPage.items
-                                .filterIsInstance<StreamInfoItem>()
-                                .map { it.toVideoItem() }
-                                .filter(::isValid)
-                                .take(6)
-                                .map { v -> v to (scoreVideo(v, profile) + 1.2) }
-                        }.getOrDefault(emptyList())
+                    NewPipeRepository.runBlockingWithTimeout(3_500L) {
+                        val extractor = ServiceList.YouTube.getSearchExtractor(query)
+                        extractor.fetchPage()
+                        extractor.initialPage.items
+                            .filterIsInstance<StreamInfoItem>()
+                            .map { it.toVideoItem() }
+                            .filter(::isValid)
+                            .take(6)
+                            .map { v -> v to (scoreVideo(v, profile) + 1.2) }
                     }.orEmpty()
                 }
             }
@@ -277,9 +274,10 @@ object LocalRecommendationEngine {
 
         // Respaldo inmediato si hubo pocos resultados
         if (candidates.size < 8) {
-            val trending = withTimeoutOrNull(3_500L) {
-                NewPipeRepository.loadTrending(resetPage = pageIndex == 0).getOrDefault(emptyList())
-            }.orEmpty().filter(::isValid).take(10)
+            val trending = NewPipeRepository.loadTrending(resetPage = pageIndex == 0)
+                .getOrDefault(emptyList())
+                .filter(::isValid)
+                .take(10)
             trending.forEach { candidates.add(it to scoreVideo(it, profile)) }
         }
 
@@ -310,7 +308,7 @@ object LocalRecommendationEngine {
         val profile = buildUserProfile(context)
         val queries = buildDiscoveryQueries(profile)
             .map { "$it #shorts" }
-            .ifEmpty { listOf("#shorts", "shorts español", "youtube shorts viral") }
+            .ifEmpty { listOf("#shorts", "shorts español", "youtube shorts viral", "shorts humor") }
 
         val selectedQueries = listOf(
             queries[pageIndex % queries.size],
@@ -320,22 +318,20 @@ object LocalRecommendationEngine {
         val found = coroutineScope {
             selectedQueries.map { q ->
                 async {
-                    withTimeoutOrNull(3_500L) {
-                        runCatching {
-                            val extractor = ServiceList.YouTube.getSearchExtractor(q)
-                            extractor.fetchPage()
-                            extractor.initialPage.items
-                                .filterIsInstance<StreamInfoItem>()
-                                .filter { it.url.contains("/shorts/") || it.duration in 1..75 }
-                                .map { item ->
-                                    val base = item.toVideoItem()
-                                    val cleanUrl = if (base.url.contains("watch?v=")) {
-                                        val id = base.url.substringAfter("v=").substringBefore("&")
-                                        "https://www.youtube.com/shorts/$id"
-                                    } else base.url
-                                    base.copy(url = cleanUrl, duration = "SHORT")
-                                }
-                        }.getOrDefault(emptyList())
+                    NewPipeRepository.runBlockingWithTimeout(3_800L) {
+                        val extractor = ServiceList.YouTube.getSearchExtractor(q)
+                        extractor.fetchPage()
+                        extractor.initialPage.items
+                            .filterIsInstance<StreamInfoItem>()
+                            .filter { it.url.contains("/shorts/") || it.duration in 1..75 }
+                            .map { item ->
+                                val base = item.toVideoItem()
+                                val cleanUrl = if (base.url.contains("watch?v=")) {
+                                    val id = base.url.substringAfter("v=").substringBefore("&")
+                                    "https://www.youtube.com/shorts/$id"
+                                } else base.url
+                                base.copy(url = cleanUrl, duration = "SHORT")
+                            }
                     }.orEmpty()
                 }
             }.awaitAll().flatten()
@@ -381,14 +377,18 @@ object LocalRecommendationEngine {
     }
 
     private fun StreamInfoItem.toVideoItem(fallbackAvatar: String = ""): VideoItem {
-        val bestThumb = thumbnails.firstOrNull { it.width in 320..640 }?.url
-            ?: thumbnails.lastOrNull()?.url.orEmpty()
-        val avatar = uploaderAvatars.lastOrNull()?.url.orEmpty().ifBlank { fallbackAvatar }
-        val secs = duration
+        val bestThumb = YouTubeAccountService.normalizeImageUrl(
+            thumbnails.firstOrNull { it.width in 320..640 }?.url
+                ?: thumbnails.lastOrNull()?.url.orEmpty()
+        )
+        val avatar = YouTubeAccountService.normalizeImageUrl(
+            uploaderAvatars.lastOrNull()?.url.orEmpty().ifBlank { fallbackAvatar }
+        )
         val formattedDuration = when {
-            secs <= 0 -> "EN VIVO"
-            secs >= 3600 -> String.format(Locale.US, "%d:%02d:%02d", secs / 3600, (secs % 3600) / 60, secs % 60)
-            else -> String.format(Locale.US, "%02d:%02d", (secs % 3600) / 60, secs % 60)
+            streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM -> "EN VIVO"
+            duration <= 0 -> ""
+            duration >= 3600 -> String.format(Locale.US, "%d:%02d:%02d", duration / 3600, (duration % 3600) / 60, duration % 60)
+            else -> String.format(Locale.US, "%02d:%02d", (duration % 3600) / 60, duration % 60)
         }
         val viewsText = when {
             viewCount < 0 -> ""
