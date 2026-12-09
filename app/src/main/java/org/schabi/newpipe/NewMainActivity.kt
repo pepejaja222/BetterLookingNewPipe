@@ -21,23 +21,31 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.schabi.newpipe.player.playqueue.SinglePlayQueue
+import org.schabi.newpipe.ui.data.AppPreferences
+import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.screens.NewPipeApp
 import org.schabi.newpipe.util.NavigationHelper
 
 class NewMainActivity : AppCompatActivity() {
 
     private var isFullscreen by mutableStateOf(false)
+    private var incomingVideoUrl by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        requestNotificationPermissionIfNeeded()
 
-        val incomingUrl = intent?.dataString ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
+        // Sincronizar idioma/región del extractor y caché antes de cargar la UI
+        AppPreferences.syncExtractorLocalization(this)
+        MediaCacheManager.applyImageCacheConfig(this)
+        MediaCacheManager.warmUpVideoCacheAsync(this)
+
+        requestNotificationPermissionIfNeeded()
+        incomingVideoUrl = extractIncomingUrl(intent)
 
         setContent {
             NewPipeApp(
-                initialVideoUrl = incomingUrl,
+                initialVideoUrl = incomingVideoUrl,
                 isFullscreen = isFullscreen,
                 onSetFullscreen = { enable -> setFullscreenMode(enable) },
                 onPlayBackground = { streamInfo ->
@@ -78,6 +86,19 @@ class NewMainActivity : AppCompatActivity() {
                 }
             )
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractIncomingUrl(intent)?.let { url ->
+            incomingVideoUrl = url
+        }
+    }
+
+    private fun extractIncomingUrl(intent: Intent?): String? {
+        val raw = intent?.dataString ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
+        return raw?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
