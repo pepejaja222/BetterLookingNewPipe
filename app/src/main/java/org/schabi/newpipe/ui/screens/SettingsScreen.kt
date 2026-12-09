@@ -60,8 +60,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -77,10 +79,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
-import org.schabi.newpipe.ui.components.YouTubeLoginDialog
 import org.schabi.newpipe.ui.components.SafeOutlinedTextField
+import org.schabi.newpipe.ui.components.YouTubeLoginDialog
 import org.schabi.newpipe.ui.data.AppPreferences
 import org.schabi.newpipe.ui.data.FeedRefreshInterval
+import org.schabi.newpipe.ui.data.MediaCacheManager
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.theme.AppColorPalette
 import org.schabi.newpipe.ui.theme.ThemeMode
@@ -128,6 +131,13 @@ fun SettingsScreen(
     var showYouTubeLogin by remember { mutableStateOf(false) }
 
     // Estados de preferencias de NewPipe
+    var feedGridColumns by remember { mutableIntStateOf(AppPreferences.getFeedGridColumns(context)) }
+    var personalizedFeed by remember { mutableStateOf(AppPreferences.isPersonalizedFeedEnabled(context)) }
+    var imageCacheLimitMb by remember { mutableIntStateOf(AppPreferences.getImageCacheSizeMb(context)) }
+    var videoCacheLimitMb by remember { mutableIntStateOf(AppPreferences.getVideoCacheSizeMb(context)) }
+    var imageCacheUsageBytes by remember { mutableLongStateOf(0L) }
+    var videoCacheUsageBytes by remember { mutableLongStateOf(0L) }
+
     var mobileQuality by remember { mutableStateOf(AppPreferences.getMobileQuality(context)) }
     var videoFormat by remember { mutableStateOf(AppPreferences.getVideoFormat(context)) }
     var audioFormat by remember { mutableStateOf(AppPreferences.getAudioFormat(context)) }
@@ -145,8 +155,7 @@ fun SettingsScreen(
     var externalAudioPlayer by remember { mutableStateOf(AppPreferences.getBoolean(context, "use_external_audio_player_key", false)) }
     var autoPlay by remember { mutableStateOf(AppPreferences.getBoolean(context, "auto_play_key", true)) }
     var resumePlayback by remember { mutableStateOf(AppPreferences.getBoolean(context, "resume_playback_key", true)) }
-    var rememberPopupPos by remember { mutableStateOf(AppPreferences.getBoolean(context, "popup_remember_size_pos_key", true)) }
-    var gestureControls by remember { mutableStateOf(AppPreferences.getBoolean(context, "player_gesture_controls_key", true)) }
+    var gestureControls by remember { mutableStateOf(AppPreferences.isPlayerGesturesEnabled(context)) }
     var brightnessGesture by remember { mutableStateOf(AppPreferences.getBoolean(context, "bright_gesture_control_key", true)) }
     var volumeGesture by remember { mutableStateOf(AppPreferences.getBoolean(context, "volume_gesture_control_key", true)) }
     var inexactSeek by remember { mutableStateOf(AppPreferences.getBoolean(context, "use_inexact_seek_key", true)) }
@@ -164,6 +173,17 @@ fun SettingsScreen(
     var autoUpdateEnabled by remember { mutableStateOf(AppPreferences.getBoolean(context, "auto_update_enabled_key", true)) }
 
     var activeChoiceDialog by remember { mutableStateOf<ChoiceDialogState?>(null) }
+
+    fun refreshCacheUsage() {
+        scope.launch {
+            imageCacheUsageBytes = MediaCacheManager.getImageCacheUsageBytes(context)
+            videoCacheUsageBytes = MediaCacheManager.getVideoCacheUsageBytes(context)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshCacheUsage()
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         TopAppBar(
@@ -225,20 +245,20 @@ fun SettingsScreen(
                                         .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.primaryContainer)
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AccountCircle,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(32.dp),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
                                     val avatar = ytAccount?.avatarUrl.orEmpty()
+                                        .ifBlank { AppPreferences.getYouTubeAccountAvatarUrl(context) }
                                     if (avatar.isNotBlank()) {
                                         AsyncImage(
                                             model = avatar,
                                             contentDescription = "Foto de perfil",
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.AccountCircle,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(32.dp),
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
                                     }
                                 }
@@ -275,11 +295,13 @@ fun SettingsScreen(
                                     }
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = ytAccount?.name ?: "Cuenta local en este dispositivo",
+                                        text = ytAccount?.name?.ifBlank { "Cuenta de Google" }
+                                            ?: "Cuenta local en este dispositivo",
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     val email = ytAccount?.email.orEmpty()
+                                        .ifBlank { AppPreferences.getYouTubeAccountHandle(context) }
                                     if (email.isNotBlank()) {
                                         Text(
                                             text = email,
@@ -381,7 +403,7 @@ fun SettingsScreen(
             }
 
             // 2. APARIENCIA Y PALETA DE COLORES
-            if (matchesFilter("apariencia", "tema", "color", "oscuro", "claro", "paleta", "dinámicos")) {
+            if (matchesFilter("apariencia", "tema", "color", "oscuro", "claro", "paleta", "dinámicos", "tamaño", "miniaturas", "feed", "columnas")) {
                 item {
                     SettingsSectionCard(
                         title = "Apariencia y colores",
@@ -403,6 +425,35 @@ fun SettingsScreen(
                                     selected = themeMode == mode,
                                     onClick = { onChangeThemeMode(mode) },
                                     label = { Text(mode.label) }
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Text(
+                            text = "Tamaño de miniaturas en el feed",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp)
+                        ) {
+                            listOf(
+                                1 to "Grande (1)",
+                                2 to "Mediano (2)",
+                                3 to "Compacto (3)"
+                            ).forEach { (cols, label) ->
+                                FilterChip(
+                                    selected = feedGridColumns == cols,
+                                    onClick = {
+                                        feedGridColumns = cols
+                                        AppPreferences.setFeedGridColumns(context, cols)
+                                    },
+                                    label = { Text(label) }
                                 )
                             }
                         }
@@ -656,6 +707,7 @@ fun SettingsScreen(
                             checked = gestureControls,
                             onCheckedChange = {
                                 gestureControls = it
+                                AppPreferences.setPlayerGesturesEnabled(context, it)
                                 AppPreferences.setBoolean(context, "player_gesture_controls_key", it)
                             }
                         )
@@ -687,15 +739,6 @@ fun SettingsScreen(
                             }
                         )
                         SettingsToggleRow(
-                            title = "Recordar tamaño de ventana emergente",
-                            subtitle = "Conserva la última posición del reproductor flotante",
-                            checked = rememberPopupPos,
-                            onCheckedChange = {
-                                rememberPopupPos = it
-                                AppPreferences.setBoolean(context, "popup_remember_size_pos_key", it)
-                            }
-                        )
-                        SettingsToggleRow(
                             title = "Usar reproductor de video externo",
                             subtitle = "Abre los videos en apps externas como VLC o MPV",
                             checked = externalVideoPlayer,
@@ -718,12 +761,22 @@ fun SettingsScreen(
             }
 
             // 5. FEED, CONTENIDO Y REGIÓN
-            if (matchesFilter("contenido", "feed", "país", "idioma", "comentarios", "relacionados", "edad", "kodi", "actualizaciones")) {
+            if (matchesFilter("contenido", "feed", "personalizado", "recomendaciones", "país", "idioma", "comentarios", "relacionados", "edad", "kodi", "actualizaciones", "tamaño", "miniaturas", "columnas")) {
                 item {
                     SettingsSectionCard(
                         title = "Feed, contenido y región",
                         icon = Icons.Default.Explore
                     ) {
+                        SettingsToggleRow(
+                            title = "Recomendaciones personalizadas en «Para ti»",
+                            subtitle = "Adapta el feed a tus suscripciones, historial o cuenta de Google",
+                            checked = personalizedFeed,
+                            onCheckedChange = {
+                                personalizedFeed = it
+                                AppPreferences.setPersonalizedFeedEnabled(context, it)
+                                onAccountChanged()
+                            }
+                        )
                         SettingsChoiceRow(
                             title = "Actualización automática de «Para ti»",
                             value = refreshInterval.label,
@@ -888,7 +941,7 @@ fun SettingsScreen(
             }
 
             // 7. PRIVACIDAD, HISTORIAL Y CACHÉ
-            if (matchesFilter("privacidad", "historial", "caché", "borrar", "limpiar")) {
+            if (matchesFilter("privacidad", "historial", "caché", "borrar", "limpiar", "imágenes", "video", "disco")) {
                 item {
                     SettingsSectionCard(
                         title = "Privacidad, historial y caché",
@@ -910,6 +963,76 @@ fun SettingsScreen(
                             onCheckedChange = {
                                 searchHistoryEnabled = it
                                 AppPreferences.setBoolean(context, "enable_search_history_key", it)
+                            }
+                        )
+                        SettingsChoiceRow(
+                            title = "Límite de caché de imágenes",
+                            value = if (imageCacheLimitMb == 0) {
+                                "Desactivada"
+                            } else {
+                                "$imageCacheLimitMb MB (En uso: ${MediaCacheManager.formatSize(imageCacheUsageBytes)})"
+                            },
+                            onClick = {
+                                val options = listOf("0 MB (Desactivada)", "50 MB", "150 MB", "300 MB", "500 MB")
+                                val currentLabel = if (imageCacheLimitMb == 0) "0 MB (Desactivada)" else "$imageCacheLimitMb MB"
+                                activeChoiceDialog = ChoiceDialogState(
+                                    title = "Caché de imágenes",
+                                    options = options,
+                                    current = currentLabel,
+                                    onSelect = { chosen ->
+                                        val mb = chosen.substringBefore(" ").toIntOrNull() ?: 150
+                                        imageCacheLimitMb = mb
+                                        AppPreferences.setImageCacheSizeMb(context, mb)
+                                        MediaCacheManager.applyImageCacheConfig(context)
+                                        refreshCacheUsage()
+                                    }
+                                )
+                            }
+                        )
+                        SettingsChoiceRow(
+                            title = "Límite de caché de vídeo y Shorts",
+                            value = if (videoCacheLimitMb == 0) {
+                                "Desactivada"
+                            } else {
+                                "$videoCacheLimitMb MB (En uso: ${MediaCacheManager.formatSize(videoCacheUsageBytes)})"
+                            },
+                            onClick = {
+                                val options = listOf("0 MB (Desactivada)", "256 MB", "512 MB", "1024 MB", "2048 MB")
+                                val currentLabel = if (videoCacheLimitMb == 0) "0 MB (Desactivada)" else "$videoCacheLimitMb MB"
+                                activeChoiceDialog = ChoiceDialogState(
+                                    title = "Caché de vídeo y Shorts",
+                                    options = options,
+                                    current = currentLabel,
+                                    onSelect = { chosen ->
+                                        val mb = chosen.substringBefore(" ").toIntOrNull() ?: 512
+                                        videoCacheLimitMb = mb
+                                        AppPreferences.setVideoCacheSizeMb(context, mb)
+                                        MediaCacheManager.getOrCreateVideoCache(context)
+                                        refreshCacheUsage()
+                                    }
+                                )
+                            }
+                        )
+                        ListItem(
+                            headlineContent = { Text("Limpiar caché de imágenes") },
+                            supportingContent = { Text("Ocupado: ${MediaCacheManager.formatSize(imageCacheUsageBytes)}") },
+                            modifier = Modifier.clickable {
+                                scope.launch {
+                                    MediaCacheManager.clearImageCache(context)
+                                    refreshCacheUsage()
+                                    Toast.makeText(context, "Caché de imágenes borrada", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                        ListItem(
+                            headlineContent = { Text("Limpiar caché de vídeo y Shorts") },
+                            supportingContent = { Text("Ocupado: ${MediaCacheManager.formatSize(videoCacheUsageBytes)}") },
+                            modifier = Modifier.clickable {
+                                scope.launch {
+                                    MediaCacheManager.clearVideoCache(context)
+                                    refreshCacheUsage()
+                                    Toast.makeText(context, "Caché de vídeo borrada", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         )
                         ListItem(
@@ -936,8 +1059,10 @@ fun SettingsScreen(
                             headlineContent = { Text("Limpiar caché de metadatos") },
                             supportingContent = { Text("Fuerza la recarga de enlaces y datos de videos") },
                             modifier = Modifier.clickable {
-                                NewPipeRepository.clearCache()
-                                Toast.makeText(context, "Caché limpiada", Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    MediaCacheManager.clearMetadataCache()
+                                    Toast.makeText(context, "Caché de metadatos limpiada", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         )
                     }
