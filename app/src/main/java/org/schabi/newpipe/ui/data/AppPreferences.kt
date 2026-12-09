@@ -22,6 +22,15 @@ data class YouTubeAccountProfile(
 
 object AppPreferences {
 
+    private const val KEY_PERSONALIZED_FEED = "enable_personalized_feed_key"
+    private const val KEY_IMAGE_CACHE_MB = "image_cache_size_mb_key"
+    private const val KEY_VIDEO_CACHE_MB = "video_cache_size_mb_key"
+    private const val KEY_FEED_GRID_COLUMNS = "feed_grid_columns_key"
+    private const val KEY_PLAYER_GESTURES = "player_brightness_volume_gestures_key"
+    private const val KEY_ACCOUNT_NAME = "yt_account_display_name_key"
+    private const val KEY_ACCOUNT_HANDLE = "yt_account_handle_key"
+    private const val KEY_ACCOUNT_AVATAR = "yt_account_avatar_url_key"
+
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences("${context.packageName}_preferences", Context.MODE_PRIVATE)
 
@@ -54,20 +63,13 @@ object AppPreferences {
         }
     }
 
-    // --- Pega esto justo aquí debajo ---
-    private const val KEY_PERSONALIZED_FEED = "enable_personalized_feed_key"
-
+    // --- Feed personalizado y cuadrícula ---
     fun isPersonalizedFeedEnabled(context: Context): Boolean =
         safeBoolean(context, KEY_PERSONALIZED_FEED, true)
 
     fun setPersonalizedFeedEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_PERSONALIZED_FEED, enabled).apply()
-    } 
-    private const val KEY_FEED_GRID_COLUMNS = "feed_grid_columns_key"
-    private const val KEY_PLAYER_GESTURES = "player_brightness_volume_gestures_key"
-    private const val KEY_ACCOUNT_NAME = "yt_account_display_name_key"
-    private const val KEY_ACCOUNT_HANDLE = "yt_account_handle_key"
-    private const val KEY_ACCOUNT_AVATAR = "yt_account_avatar_url_key"
+    }
 
     /** 1 = Grande (1 por fila), 2 = Mediano (2 por fila), 3 = Compacto (3 por fila) */
     fun getFeedGridColumns(context: Context): Int =
@@ -77,6 +79,22 @@ object AppPreferences {
         prefs(context).edit().putInt(KEY_FEED_GRID_COLUMNS, columns.coerceIn(1, 3)).apply()
     }
 
+    // --- Caché de imágenes y vídeo ---
+    fun getImageCacheSizeMb(context: Context): Int =
+        safeInt(context, KEY_IMAGE_CACHE_MB, 150).coerceAtLeast(0)
+
+    fun setImageCacheSizeMb(context: Context, sizeMb: Int) {
+        prefs(context).edit().putInt(KEY_IMAGE_CACHE_MB, sizeMb.coerceAtLeast(0)).apply()
+    }
+
+    fun getVideoCacheSizeMb(context: Context): Int =
+        safeInt(context, KEY_VIDEO_CACHE_MB, 512).coerceAtLeast(0)
+
+    fun setVideoCacheSizeMb(context: Context, sizeMb: Int) {
+        prefs(context).edit().putInt(KEY_VIDEO_CACHE_MB, sizeMb.coerceAtLeast(0)).apply()
+    }
+
+    // --- Gestos del reproductor ---
     fun isPlayerGesturesEnabled(context: Context): Boolean =
         safeBoolean(context, KEY_PLAYER_GESTURES, true)
 
@@ -84,27 +102,6 @@ object AppPreferences {
         prefs(context).edit().putBoolean(KEY_PLAYER_GESTURES, enabled).apply()
     }
 
-    fun saveYouTubeAccountProfile(
-        context: Context,
-        displayName: String,
-        handle: String,
-        avatarUrl: String
-    ) {
-        prefs(context).edit()
-            .putString(KEY_ACCOUNT_NAME, displayName)
-            .putString(KEY_ACCOUNT_HANDLE, handle)
-            .putString(KEY_ACCOUNT_AVATAR, avatarUrl)
-            .apply()
-    }
-
-    fun getYouTubeAccountDisplayName(context: Context): String =
-        safeString(context, KEY_ACCOUNT_NAME, "")
-
-    fun getYouTubeAccountHandle(context: Context): String =
-        safeString(context, KEY_ACCOUNT_HANDLE, "")
-
-    fun getYouTubeAccountAvatarUrl(context: Context): String =
-        safeString(context, KEY_ACCOUNT_AVATAR, "")
     // --- Tema y colores ---
     fun getThemeMode(context: Context): ThemeMode {
         val raw = safeString(context, "m3_theme_mode", ThemeMode.SYSTEM.name)
@@ -159,10 +156,17 @@ object AppPreferences {
 
     fun getYouTubeAccount(context: Context): YouTubeAccountProfile? {
         if (!isYouTubeAccountLoggedIn(context)) return null
+        val displayName = safeString(context, KEY_ACCOUNT_NAME, "")
+            .ifBlank { safeString(context, "yt_account_name", "Cuenta de Google") }
+        val handleOrEmail = safeString(context, "yt_account_email", "")
+            .ifBlank { safeString(context, KEY_ACCOUNT_HANDLE, "") }
+        val avatar = safeString(context, KEY_ACCOUNT_AVATAR, "")
+            .ifBlank { safeString(context, "yt_account_avatar", "") }
+
         return YouTubeAccountProfile(
-            name = safeString(context, "yt_account_name", "Cuenta de Google"),
-            email = safeString(context, "yt_account_email", ""),
-            avatarUrl = safeString(context, "yt_account_avatar", ""),
+            name = displayName,
+            email = handleOrEmail,
+            avatarUrl = avatar,
             cookies = safeString(context, "yt_account_cookies", "")
         )
     }
@@ -174,8 +178,39 @@ object AppPreferences {
             .putString("yt_account_email", profile.email)
             .putString("yt_account_avatar", profile.avatarUrl)
             .putString("yt_account_cookies", profile.cookies)
+            .putString(KEY_ACCOUNT_NAME, profile.name)
+            .putString(KEY_ACCOUNT_HANDLE, profile.email)
+            .putString(KEY_ACCOUNT_AVATAR, profile.avatarUrl)
             .apply()
     }
+
+    fun saveYouTubeAccountProfile(
+        context: Context,
+        displayName: String,
+        handle: String,
+        avatarUrl: String
+    ) {
+        prefs(context).edit().apply {
+            putString(KEY_ACCOUNT_NAME, displayName)
+            putString(KEY_ACCOUNT_HANDLE, handle)
+            putString(KEY_ACCOUNT_AVATAR, avatarUrl)
+            if (displayName.isNotBlank()) putString("yt_account_name", displayName)
+            if (handle.isNotBlank()) putString("yt_account_email", handle)
+            if (avatarUrl.isNotBlank()) putString("yt_account_avatar", avatarUrl)
+        }.apply()
+    }
+
+    fun getYouTubeAccountDisplayName(context: Context): String =
+        safeString(context, KEY_ACCOUNT_NAME, "")
+            .ifBlank { safeString(context, "yt_account_name", "") }
+
+    fun getYouTubeAccountHandle(context: Context): String =
+        safeString(context, KEY_ACCOUNT_HANDLE, "")
+            .ifBlank { safeString(context, "yt_account_email", "") }
+
+    fun getYouTubeAccountAvatarUrl(context: Context): String =
+        safeString(context, KEY_ACCOUNT_AVATAR, "")
+            .ifBlank { safeString(context, "yt_account_avatar", "") }
 
     fun clearYouTubeAccount(context: Context) {
         prefs(context).edit()
@@ -184,6 +219,9 @@ object AppPreferences {
             .remove("yt_account_email")
             .remove("yt_account_avatar")
             .remove("yt_account_cookies")
+            .remove(KEY_ACCOUNT_NAME)
+            .remove(KEY_ACCOUNT_HANDLE)
+            .remove(KEY_ACCOUNT_AVATAR)
             .apply()
     }
 
@@ -239,12 +277,11 @@ object AppPreferences {
     }
 
     private fun formatSpeed(value: Float): String {
-        val clean = if (value % 1.0f == 0f) {
+        return if (value % 1.0f == 0f) {
             String.format(Locale.US, "%.1fx", value)
         } else {
             String.format(Locale.US, "%sx", value.toString().trimEnd('0').trimEnd('.'))
         }
-        return clean
     }
 
     fun getPlayerOrientation(context: Context): String =
