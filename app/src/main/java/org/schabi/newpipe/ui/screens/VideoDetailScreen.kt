@@ -33,9 +33,12 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +72,7 @@ import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.ui.components.CompactVideoCard
 import org.schabi.newpipe.ui.components.DownloadBottomSheet
 import org.schabi.newpipe.ui.components.EmbeddedPlayer
+import org.schabi.newpipe.ui.data.AudioTrackOption
 import org.schabi.newpipe.ui.data.CommentItem
 import org.schabi.newpipe.ui.data.NewPipeRepository
 import org.schabi.newpipe.ui.data.VideoDetails
@@ -93,13 +97,16 @@ fun VideoDetailScreen(
     onOpenChannel: (String) -> Unit,
     onPlayBackground: (StreamInfo) -> Unit,
     onPlayPopup: (StreamInfo) -> Unit,
-    onShare: (String, String) -> Unit
+    onShare: (String, String) -> Unit,
+    selectedAudioTrack: AudioTrackOption? = null,
+    onSelectAudioTrack: (AudioTrackOption) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var isSubscribed by remember(videoUrl, details?.channelUrl) { mutableStateOf(false) }
     var showDownloadSheet by remember(videoUrl) { mutableStateOf(false) }
+    var showAudioTrackMenu by remember(videoUrl) { mutableStateOf(false) }
 
     var comments by remember(videoUrl) { mutableStateOf<List<CommentItem>>(emptyList()) }
     var nextCommentsPage by remember(videoUrl) { mutableStateOf<Page?>(null) }
@@ -181,6 +188,9 @@ fun VideoDetailScreen(
             isFullscreen = true,
             onToggleFullscreen = onToggleFullscreen,
             onMinimize = onMinimize,
+            audioTracks = details?.audioTracks.orEmpty(),
+            selectedAudioTrack = selectedAudioTrack,
+            onSelectAudioTrack = onSelectAudioTrack,
             modifier = Modifier.fillMaxSize()
         )
         return
@@ -201,6 +211,9 @@ fun VideoDetailScreen(
                 isFullscreen = false,
                 onToggleFullscreen = onToggleFullscreen,
                 onMinimize = onMinimize,
+                audioTracks = details.audioTracks,
+                selectedAudioTrack = selectedAudioTrack,
+                onSelectAudioTrack = onSelectAudioTrack,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 9f)
@@ -359,6 +372,42 @@ fun VideoDetailScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
+                        if (details.audioTracks.size > 1) {
+                            item {
+                                Box {
+                                    AssistChip(
+                                        onClick = { showAudioTrackMenu = true },
+                                        label = {
+                                            Text(
+                                                text = selectedAudioTrack?.label ?: "Idioma de audio",
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(Icons.Default.Translate, contentDescription = null)
+                                        }
+                                    )
+                                    DropdownMenu(
+                                        expanded = showAudioTrackMenu,
+                                        onDismissRequest = { showAudioTrackMenu = false }
+                                    ) {
+                                        details.audioTracks.forEach { track ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    val prefix = if (track.id == selectedAudioTrack?.id) "✓ " else ""
+                                                    Text("$prefix${track.label}")
+                                                },
+                                                onClick = {
+                                                    showAudioTrackMenu = false
+                                                    onSelectAudioTrack(track)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         item {
                             AssistChip(
                                 onClick = { onPlayBackground(details.rawStreamInfo) },
